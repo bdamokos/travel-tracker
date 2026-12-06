@@ -335,7 +335,7 @@ describe('single-flight coalescing', () => {
     });
     fetchMock.mockImplementationOnce(async () => {
       await gate;
-      return new Response('{}', { status: 500 });
+      return new Response('{}', { status: 400 });
     });
     fetchMock.mockImplementation(answer!);
     const batch = weatherService.getTodayWeatherBatch([[41, 42]]);
@@ -405,15 +405,23 @@ describe('batch upstream work bounds', () => {
     });
     const batchOf = (offset: number): Array<[number, number]> =>
       Array.from({ length: 200 }, (_, i) => [((offset + i) % 170) - 85, Math.floor((offset + i) / 170)]);
-    const outcomes = await Promise.all([0, 200, 400, 600].map(offset =>
-      weatherService.getTodayWeatherBatch(batchOf(offset), { deadlineMs: 50 })
-    ));
-    const pendingTotal = outcomes.reduce((sum, outcome) => sum + outcome.pending.length, 0);
-    expect(pendingTotal).toBe(800);
+    const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+    // Not awaited: 600 points need 12 rate-limited requests; we inspect the queue instead.
+    [0, 200, 400, 600].forEach(offset => {
+      void weatherService.getTodayWeatherBatch(batchOf(offset));
+    });
+    for (let i = 0; i < 250 && (fetchMock.mock.calls.length === 0 || weatherServiceTestUtils.upstreamQueueLength() < 11); i++) {
+      await pause(20);
+    }
+    await pause(200);
     // One chunk request is at the gated fetch; the rest wait in the upstream queue (50 points each).
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const queuedChunks = weatherServiceTestUtils.upstreamQueueLength();
     expect((queuedChunks + 1) * 50).toBe(weatherModule.MAX_INTERACTIVE_COLD_BATCH_POINTS);
+
+    const overBudget = await weatherService.getTodayWeatherBatch([[89, 179]], { deadlineMs: 50 });
+    expect(overBudget.pending).toEqual(['89.0000,179.0000']);
+    expect(weatherServiceTestUtils.upstreamQueueLength()).toBe(queuedChunks);
     weatherServiceTestUtils.resetRateLimitStateForTests();
     release();
   }, 30_000);
@@ -453,4 +461,54 @@ describe('single-flight after failures', () => {
     const outcomes = await Promise.allSettled([first, second]);
     expect(outcomes.map(outcome => outcome.status)).toEqual(['rejected', 'rejected']);
   });
+});
+
+describe('forecast window and chunk retry', () => {
+  it('treats today+15 as the last forecast day', () => {
+    const now = new Date();
+    const dayAt = (offset: number): string => {
+      const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+      return formatISO(day, { representation: 'date' });
+    };
+    expect(weatherServiceTestUtils.isWithinForecastWindow(dayAt(15), now)).toBe(true);
+    expect(weatherServiceTestUtils.isWithinForecastWindow(dayAt(16), now)).toBe(false);
+  });
+
+  it('never asks the forecast endpoint for today+16 in range requests', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const start = new Date();
+    const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 20);
+    await weatherService.getWeatherForLocation({ id: 'r', name: 'R', coordinates: [71, 72], date: start, endDate: end } as never);
+    const forecastEnds = fetchMock.mock.calls
+      .map(call => new URL(String(call[0])))
+      .filter(url => url.hostname === 'api.open-meteo.com')
+      .map(url => url.searchParams.get('end_date'));
+    const lastValid = formatISO(new Date(start.getFullYear(), start.getMonth(), start.getDate() + 15), { representation: 'date' });
+    expect(forecastEnds).toEqual([lastValid]);
+  }, 30_000);
+
+  it('retries a transiently failed chunk once with the same single request', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const answer = fetchMock.getMockImplementation();
+    fetchMock.mockImplementationOnce(async () => new Response('{}', { status: 503 }));
+    fetchMock.mockImplementation(answer!);
+    const result = await weatherService.getTodayWeatherBatch([[73, 1], [74, 2]]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(urlCoordinates(String(fetchMock.mock.calls[1][0])).latitudes).toEqual(['73', '74']);
+    expect(Object.keys(result.results)).toHaveLength(2);
+    expect(result.unavailable).toEqual([]);
+  }, 10_000);
+
+  it('gives up after one retry and does not retry deterministic 4xx failures', async () => {
+    const failing = installOpenMeteoMock({ status: 500 });
+    const after500 = await weatherService.getTodayWeatherBatch([[75, 1]]);
+    expect(failing).toHaveBeenCalledTimes(2);
+    expect(after500.unavailable).toEqual(['75.0000,1.0000']);
+
+    weatherServiceTestUtils.resetRateLimitStateForTests();
+    const rejected = installOpenMeteoMock({ status: 400 });
+    const after400 = await weatherService.getTodayWeatherBatch([[76, 1]]);
+    expect(rejected).toHaveBeenCalledTimes(1);
+    expect(after400.unavailable).toEqual(['76.0000,1.0000']);
+  }, 10_000);
 });

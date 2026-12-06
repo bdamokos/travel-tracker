@@ -34,6 +34,8 @@ let rateLimitBackoffUntil = 0;
 
 const OPEN_METEO_ARCHIVE_MIN_DATE = new Date(Date.UTC(2016, 0, 1));
 export const MAX_LOCATION_WEATHER_SPAN_DAYS = 370;
+/** Last day the Open-Meteo forecast endpoint accepts, as an offset from today (today+16 is rejected). */
+export const OPEN_METEO_FORECAST_LAST_DAY_OFFSET = 15;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
@@ -539,7 +541,7 @@ function findMissingDatesForRange(daily: WeatherData[], startISO: string, endISO
 function needsForecastRefresh(summary: WeatherSummary): boolean {
   const today = new Date();
   const todayISO = toISODate(today);
-  const horizonISO = toISODate(addDays(new Date(today.getFullYear(), today.getMonth(), today.getDate()), 16));
+  const horizonISO = toISODate(addDays(new Date(today.getFullYear(), today.getMonth(), today.getDate()), OPEN_METEO_FORECAST_LAST_DAY_OFFSET));
   return summary.dailyWeather.some(d => {
     if (d.dataSource !== 'historical-average') return false;
     if (d.date < todayISO || d.date > horizonISO) return false;
@@ -761,7 +763,7 @@ async function fetchOpenMeteoRangeSmart(
   const today = new Date();
   const archiveEnd = addDays(new Date(today.getFullYear(), today.getMonth(), today.getDate()), -5);
   const forecastStart = addDays(archiveEnd, 1);
-  const forecastMaxEnd = addDays(new Date(today.getFullYear(), today.getMonth(), today.getDate()), 16);
+  const forecastMaxEnd = addDays(new Date(today.getFullYear(), today.getMonth(), today.getDate()), OPEN_METEO_FORECAST_LAST_DAY_OFFSET);
 
   const parts: WeatherData[] = [];
 
@@ -976,7 +978,7 @@ function chunkArray<T>(items: T[], size: number): T[][] {
 function isWithinForecastWindow(dayISO: string, now: Date): boolean {
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const firstISO = toISODate(addDays(todayStart, -4));
-  const lastISO = toISODate(addDays(todayStart, 16));
+  const lastISO = toISODate(addDays(todayStart, OPEN_METEO_FORECAST_LAST_DAY_OFFSET));
   return dayISO >= firstISO && dayISO <= lastISO;
 }
 
@@ -996,17 +998,14 @@ async function readFreshSingleDay(coords: [number, number], dayISO: string, now:
   return cached.summary.dailyWeather.find(d => d.date === dayISO) ?? null;
 }
 
-/**
- * Fetches one day of forecast weather for up to OPEN_METEO_MAX_LOCATIONS_PER_REQUEST points in a
- * single upstream request and writes each location's single-day cache entry.
- */
-async function fetchForecastDayChunk(
+type ForecastChunkAttempt = { found: Map<string, WeatherData>; retryable: boolean };
+
+async function attemptForecastDayChunk(
   points: BatchPoint[],
   dayISO: string,
   priority: WeatherPriorityRef
-): Promise<Map<string, WeatherData>> {
+): Promise<ForecastChunkAttempt> {
   const found = new Map<string, WeatherData>();
-  if (points.length === 0) return found;
   const url = buildOpenMeteoDailyUrl(
     points.map(p => p.coords[0]),
     points.map(p => p.coords[1]),
@@ -1018,12 +1017,13 @@ async function fetchForecastDayChunk(
     const res = await rateLimitedFetch(url, priority);
     if (!res.ok) {
       log('batch:non-ok', { status: res.status, count: points.length, dayISO });
-      return found;
+      // 4xx other than 429 is deterministic (bad request); retrying cannot help.
+      return { found, retryable: res.status === 429 || res.status >= 500 };
     }
     const payloads = splitOpenMeteoLocationPayloads(await res.json(), points.length);
     if (!payloads) {
       log('batch:shape-mismatch', { count: points.length, dayISO });
-      return found;
+      return { found, retryable: true };
     }
     const now = new Date();
     for (let i = 0; i < points.length; i++) {
@@ -1038,10 +1038,33 @@ async function fetchForecastDayChunk(
       }
     }
     log('batch:success', { requested: points.length, found: found.size, dayISO });
+    return { found, retryable: false };
   } catch (error) {
     log('batch:error', { count: points.length, dayISO, error: error instanceof Error ? error.message : String(error) });
+    return { found, retryable: true };
   }
-  return found;
+}
+
+/** Transient chunk failures (network, timeout, 5xx, exhausted 429, malformed body) get one more attempt. */
+const FORECAST_CHUNK_MAX_ATTEMPTS = 2;
+
+/**
+ * Fetches one day of forecast weather for up to OPEN_METEO_MAX_LOCATIONS_PER_REQUEST points in a
+ * single upstream request and writes each location's single-day cache entry. A transient failure
+ * is retried once with the same single request (never the per-point historical average).
+ */
+async function fetchForecastDayChunk(
+  points: BatchPoint[],
+  dayISO: string,
+  priority: WeatherPriorityRef
+): Promise<Map<string, WeatherData>> {
+  if (points.length === 0) return new Map();
+  let outcome = await attemptForecastDayChunk(points, dayISO, priority);
+  for (let attempt = 1; attempt < FORECAST_CHUNK_MAX_ATTEMPTS && outcome.retryable; attempt++) {
+    log('batch:retry', { count: points.length, dayISO, attempt: attempt + 1 });
+    outcome = await attemptForecastDayChunk(points, dayISO, priority);
+  }
+  return outcome.found;
 }
 
 class WeatherService {
@@ -1334,7 +1357,7 @@ class WeatherService {
       throw new Error('Invalid forecast day count');
     }
     const start = new Date();
-    const end = addDays(start, Math.max(1, Math.min(16, days)) - 1);
+    const end = addDays(start, Math.max(1, Math.min(OPEN_METEO_FORECAST_LAST_DAY_OFFSET + 1, days)) - 1);
     return fetchOpenMeteoRangeSmart(coords, toISODate(start), toISODate(end));
   }
 }
