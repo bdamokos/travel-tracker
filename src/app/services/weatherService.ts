@@ -205,6 +205,8 @@ export type WeatherPriorityRef = { priority: WeatherFetchPriority };
 type QueuedUpstreamRequest = {
   url: string;
   priorityRef: WeatherPriorityRef;
+  /** 429 responses already received for this request. */
+  attempt: number;
   resolve: (response: Response) => void;
   reject: (error: unknown) => void;
 };
@@ -214,16 +216,21 @@ function toPriorityRef(priority?: WeatherFetchPriority | WeatherPriorityRef): We
   return { priority: priority ?? 'interactive' };
 }
 
+/** A hung upstream call must not stall the queue or pin its single-flight entry. */
+export const UPSTREAM_REQUEST_TIMEOUT_MS = 15_000;
+
 let upstreamQueue: QueuedUpstreamRequest[] = [];
 let upstreamPumpRunning = false;
 
 /**
  * Queues an Open-Meteo request. One pump serves requests with 1 req/s spacing and shared 429
  * backoff; interactive requests always go before background ones (FIFO within each class).
+ * A request answered with 429 goes back to the front of the queue and the next request is
+ * picked by priority once the backoff window ends.
  */
 function rateLimitedFetch(url: string, priority?: WeatherFetchPriority | WeatherPriorityRef): Promise<Response> {
   return new Promise<Response>((resolve, reject) => {
-    upstreamQueue.push({ url, priorityRef: toPriorityRef(priority), resolve, reject });
+    upstreamQueue.push({ url, priorityRef: toPriorityRef(priority), attempt: 0, resolve, reject });
     void runUpstreamPump();
   });
 }
@@ -236,17 +243,33 @@ function takeNextUpstreamRequest(): QueuedUpstreamRequest | undefined {
   return next;
 }
 
+async function waitForUpstreamSlot(): Promise<void> {
+  const now = Date.now();
+  const waitForSpacing = Math.max(0, RATE_LIMIT_MS - (now - lastRequestTime));
+  const waitForBackoff = Math.max(0, rateLimitBackoffUntil - now);
+  await sleep(Math.max(waitForSpacing, waitForBackoff));
+}
+
 async function runUpstreamPump(): Promise<void> {
   if (upstreamPumpRunning) return;
   upstreamPumpRunning = true;
   const queueAtStart = upstreamQueue;
   try {
     for (;;) {
+      if (upstreamQueue !== queueAtStart || upstreamQueue.length === 0) return;
+      // Pick only after spacing/backoff so requests queued meanwhile compete by priority.
+      await waitForUpstreamSlot();
       if (upstreamQueue !== queueAtStart) return; // reset by tests
       const next = takeNextUpstreamRequest();
       if (!next) return;
       try {
-        next.resolve(await performRateLimitedFetch(next.url));
+        const response = await performUpstreamAttempt(next.url, next.attempt);
+        if (response === 'retry') {
+          next.attempt++;
+          upstreamQueue.unshift(next);
+          continue;
+        }
+        next.resolve(response);
       } catch (error) {
         next.reject(error);
       }
@@ -256,55 +279,56 @@ async function runUpstreamPump(): Promise<void> {
   }
 }
 
-async function performRateLimitedFetch(url: string): Promise<Response> {
-  for (let attempt = 0; attempt <= RATE_LIMIT_MAX_RETRIES; attempt++) {
-    const now = Date.now();
-    const waitForSpacing = Math.max(0, RATE_LIMIT_MS - (now - lastRequestTime));
-    const waitForBackoff = Math.max(0, rateLimitBackoffUntil - now);
-    const waitMs = Math.max(waitForSpacing, waitForBackoff);
-    if (waitMs > 0) {
-      await sleep(waitMs);
+async function fetchWithTimeout(url: string): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), UPSTREAM_REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { headers: { 'Accept': 'application/json' }, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      log('rateLimitedFetch:timeout', { url, timeoutMs: UPSTREAM_REQUEST_TIMEOUT_MS });
+      throw new Error(`Open-Meteo request timed out after ${UPSTREAM_REQUEST_TIMEOUT_MS} ms`);
     }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-    lastRequestTime = Date.now();
-    log('HTTP GET', url);
-    const response = await fetch(url, { headers: { 'Accept': 'application/json' } });
-    const responseTime = Date.now();
-    const headerHint = getRateLimitHeaderDelayMs(response.headers, response.status, responseTime);
+/** One upstream attempt; returns 'retry' after a 429 that still has retries left. */
+async function performUpstreamAttempt(url: string, attempt: number): Promise<Response | 'retry'> {
+  lastRequestTime = Date.now();
+  log('HTTP GET', url);
+  const response = await fetchWithTimeout(url);
+  const responseTime = Date.now();
+  const headerHint = getRateLimitHeaderDelayMs(response.headers, response.status, responseTime);
 
-    if (response.status !== 429) {
-      if (headerHint && headerHint.waitMs > 0) {
-        rateLimitBackoffUntil = Math.max(rateLimitBackoffUntil, responseTime + headerHint.waitMs);
-        log('rateLimitedFetch:header-backoff', {
-          status: response.status,
-          waitMs: headerHint.waitMs,
-          source: headerHint.source
-        });
-      }
-      return response;
+  if (response.status !== 429) {
+    if (headerHint && headerHint.waitMs > 0) {
+      rateLimitBackoffUntil = Math.max(rateLimitBackoffUntil, responseTime + headerHint.waitMs);
+      log('rateLimitedFetch:header-backoff', {
+        status: response.status,
+        waitMs: headerHint.waitMs,
+        source: headerHint.source
+      });
     }
-
-    const fallbackMs = calculateFallbackBackoffMs(attempt);
-    const waitOn429Ms = Math.max(RATE_LIMIT_MS, headerHint?.waitMs ?? 0, fallbackMs);
-    rateLimitBackoffUntil = Math.max(rateLimitBackoffUntil, responseTime + waitOn429Ms);
-    log('rateLimitedFetch:429-backoff', {
-      status: response.status,
-      attempt: attempt + 1,
-      maxAttempts: RATE_LIMIT_MAX_RETRIES + 1,
-      waitMs: waitOn429Ms,
-      source: headerHint?.source ?? 'fallback',
-      retryAfter: response.headers.get('retry-after') ?? undefined,
-      rateLimitReset: response.headers.get('ratelimit-reset') ?? response.headers.get('x-ratelimit-reset') ?? undefined
-    });
-
-    if (attempt >= RATE_LIMIT_MAX_RETRIES) {
-      return response;
-    }
-
-    await sleep(waitOn429Ms);
+    return response;
   }
 
-  throw new Error('Unexpected rateLimitedFetch loop completion');
+  const fallbackMs = calculateFallbackBackoffMs(attempt);
+  const waitOn429Ms = Math.max(RATE_LIMIT_MS, headerHint?.waitMs ?? 0, fallbackMs);
+  rateLimitBackoffUntil = Math.max(rateLimitBackoffUntil, responseTime + waitOn429Ms);
+  log('rateLimitedFetch:429-backoff', {
+    status: response.status,
+    attempt: attempt + 1,
+    maxAttempts: RATE_LIMIT_MAX_RETRIES + 1,
+    waitMs: waitOn429Ms,
+    source: headerHint?.source ?? 'fallback',
+    retryAfter: response.headers.get('retry-after') ?? undefined,
+    rateLimitReset: response.headers.get('ratelimit-reset') ?? response.headers.get('x-ratelimit-reset') ?? undefined
+  });
+
+  return attempt >= RATE_LIMIT_MAX_RETRIES ? response : 'retry';
 }
 
 type InFlightFetch = {
