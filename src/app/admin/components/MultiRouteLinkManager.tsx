@@ -50,6 +50,8 @@ export default function MultiRouteLinkManager({
   const isInternalUpdate = useRef(false);
   const prevExpenseId = useRef<string | undefined>(expenseId);
   const lastNotifiedLinks = useRef<string | null>(null);
+  // True while saved links are queued for loading: local state is still empty then
+  const isHydrationPending = useRef(false);
 
   // Initialize from props - only when expense actually changes
   useEffect(() => {
@@ -72,7 +74,9 @@ export default function MultiRouteLinkManager({
       return;
     }
     
+    isHydrationPending.current = initialLinks.length > 0;
     queueMicrotask(() => {
+      isHydrationPending.current = false;
       if (initialLinks.length > 0) {
         const withTempIds = initialLinks.map((link) => ({
           ...link,
@@ -162,7 +166,8 @@ export default function MultiRouteLinkManager({
 
     if (validation.valid && links.length > 0) {
       nextLinks = linksWithSplitValues;
-    } else if (links.length === 0) {
+    } else if (links.length === 0 && !isHydrationPending.current) {
+      // An empty list is only a real change once saved links have loaded
       nextLinks = [];
     }
 

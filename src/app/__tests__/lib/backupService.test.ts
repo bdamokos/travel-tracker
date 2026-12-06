@@ -1,16 +1,43 @@
 /**
  * Integration tests for BackupService
  * 
- * These tests work with the actual backup system and existing backup files
+ * These tests work with the actual backup system against a seeded temporary data
+ * directory, never the repository's real data folder
  */
 
-import { describe, it, expect, beforeEach } from '@jest/globals';
+import { describe, it, expect, beforeAll, beforeEach, afterAll } from '@jest/globals';
 import { BackupService, BackupMetadata, BackupMetadataStore } from '@/app/lib/backupService';
 import { join } from 'path';
-import { writeFile, mkdir, access, readFile, unlink } from 'fs/promises';
+import { writeFile, mkdir, mkdtemp, access, readFile, unlink, rm } from 'fs/promises';
+import { tmpdir } from 'os';
 
 describe('BackupService Integration Tests', () => {
   let backupService: BackupService;
+  let testDataDir: string;
+  const originalTestDataDir = process.env.TEST_DATA_DIR;
+
+  beforeAll(async () => {
+    testDataDir = await mkdtemp(join(tmpdir(), 'travel-tracker-backups-'));
+    process.env.TEST_DATA_DIR = testDataDir;
+
+    // One real backup file, so the checks on existing backups always run
+    await mkdir(join(testDataDir, 'backups'));
+    await writeFile(
+      join(testDataDir, 'backups', 'deleted-trip-seeded.json'),
+      JSON.stringify({ id: 'seeded-trip', title: 'Seeded Trip' })
+    );
+    BackupService.getInstance().clearCache();
+    await BackupService.getInstance().synchronizeMetadata();
+  });
+
+  afterAll(async () => {
+    if (originalTestDataDir === undefined) {
+      delete process.env.TEST_DATA_DIR;
+    } else {
+      process.env.TEST_DATA_DIR = originalTestDataDir;
+    }
+    await rm(testDataDir, { recursive: true, force: true });
+  });
 
   beforeEach(() => {
     backupService = BackupService.getInstance();
@@ -38,7 +65,7 @@ describe('BackupService Integration Tests', () => {
   describe('Metadata Operations', () => {
     it('should load or create metadata store', async () => {
       const backups = await backupService.listBackups();
-      expect(Array.isArray(backups)).toBe(true);
+      expect(backups.map(backup => backup.originalId)).toEqual(['seeded-trip']);
     });
 
     it('should get storage statistics', async () => {

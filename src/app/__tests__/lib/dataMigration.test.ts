@@ -61,10 +61,9 @@ describe('Data Migration System', () => {
       expect(result.schemaVersion).toBe(4);
       expect(result.travelData?.locations?.[0].costTrackingLinks).toHaveLength(1);
       expect(result.travelData?.locations?.[0].costTrackingLinks?.[0].expenseId).toBe('expense-1');
-      expect(consoleSpy).toHaveBeenCalledWith(
-        'Trip test-trip-1 v3→v4 migration cleanup:',
-        ['Removed invalid expense link expense-invalid from location loc-1']
-      );
+      // Logs carry only a count: expense and travel item IDs are deliberately redacted
+      expect(consoleSpy).toHaveBeenCalledTimes(1);
+      expect(consoleSpy).toHaveBeenCalledWith('Trip test-trip-1 v3→v4 migration cleanup: 1 invalid expense link');
 
       consoleSpy.mockRestore();
     });
@@ -117,10 +116,9 @@ describe('Data Migration System', () => {
       expect(result.schemaVersion).toBe(4);
       expect(result.accommodations?.[0].costTrackingLinks).toHaveLength(1);
       expect(result.accommodations?.[0].costTrackingLinks?.[0].expenseId).toBe('expense-1');
-      expect(consoleSpy).toHaveBeenCalledWith(
-        'Trip test-trip-2 v3→v4 migration cleanup:',
-        ['Removed invalid expense link expense-invalid from accommodation acc-1']
-      );
+      // Logs carry only a count: expense and travel item IDs are deliberately redacted
+      expect(consoleSpy).toHaveBeenCalledTimes(1);
+      expect(consoleSpy).toHaveBeenCalledWith('Trip test-trip-2 v3→v4 migration cleanup: 1 invalid expense link');
 
       consoleSpy.mockRestore();
     });
@@ -175,10 +173,9 @@ describe('Data Migration System', () => {
       expect(result.schemaVersion).toBe(4);
       expect(result.travelData?.routes?.[0].costTrackingLinks).toHaveLength(1);
       expect(result.travelData?.routes?.[0].costTrackingLinks?.[0].expenseId).toBe('expense-1');
-      expect(consoleSpy).toHaveBeenCalledWith(
-        'Trip test-trip-3 v3→v4 migration cleanup:',
-        ['Removed invalid expense link expense-invalid from route route-1']
-      );
+      // Logs carry only a count: expense and travel item IDs are deliberately redacted
+      expect(consoleSpy).toHaveBeenCalledTimes(1);
+      expect(consoleSpy).toHaveBeenCalledWith('Trip test-trip-3 v3→v4 migration cleanup: 1 invalid expense link');
 
       consoleSpy.mockRestore();
     });
@@ -332,10 +329,8 @@ describe('Data Migration System', () => {
 
       expect(result.schemaVersion).toBe(CURRENT_SCHEMA_VERSION);
       expect(result.travelData?.locations?.[0].costTrackingLinks).toHaveLength(0);
-      expect(consoleSpy).toHaveBeenCalledWith(
-        'Trip test-trip-7 v3→v4 migration cleanup:',
-        ['Removed invalid expense link expense-invalid from location loc-1']
-      );
+      expect(consoleSpy).toHaveBeenCalledWith('Trip test-trip-7 v3→v4 migration cleanup: 1 invalid expense link');
+      expect(JSON.stringify(consoleSpy.mock.calls)).not.toMatch(/expense-invalid|loc-1/);
 
       consoleSpy.mockRestore();
     });

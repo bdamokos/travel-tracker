@@ -191,20 +191,11 @@ describe('Trip Data Isolation Migration Integration', () => {
     expect(expenseIds).toContain('hotel-expense');
 
     // Verify that cleanup was logged for the v3→v4 migration while allowing additional migration logs
-    const cleanupLogCall = consoleSpy.mock.calls.find(
-      ([message]) => typeof message === 'string' && message.includes('Trip trip-real-world-test v3→v4 migration cleanup:')
+    expect(consoleSpy).toHaveBeenCalledWith('Trip trip-real-world-test v3→v4 migration cleanup: 4 invalid expense links');
+    // The removed expense IDs are deliberately redacted from logs
+    expect(JSON.stringify(consoleSpy.mock.calls)).not.toMatch(
+      /invalid-cross-trip-expense|another-invalid-expense|invalid-flight-expense|invalid-hotel-expense/
     );
-    expect(cleanupLogCall).toBeDefined();
-    if (cleanupLogCall) {
-      expect(cleanupLogCall[1]).toEqual(
-        expect.arrayContaining([
-          'Removed invalid expense link invalid-cross-trip-expense from location paris-location',
-          'Removed invalid expense link another-invalid-expense from location rome-location',
-          'Removed invalid expense link invalid-flight-expense from route paris-to-rome-flight',
-          'Removed invalid expense link invalid-hotel-expense from accommodation paris-hotel'
-        ])
-      );
-    }
 
     // Verify that updatedAt timestamp was updated
     expect(migratedData.updatedAt).not.toBe(v3Data.updatedAt);
@@ -265,7 +256,7 @@ describe('Trip Data Isolation Migration Integration', () => {
 
     // No cleanup should be logged for clean data (other migration logs are allowed)
     const cleanupLogCall = consoleSpy.mock.calls.find(
-      ([message]) => typeof message === 'string' && message.includes('Trip clean-trip-test v3→v4 migration cleanup:')
+      ([message]) => typeof message === 'string' && message.includes('Trip clean-trip-test v3→v4 migration cleanup')
     );
     expect(cleanupLogCall).toBeUndefined();
 
