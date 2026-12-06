@@ -10,9 +10,10 @@
 import fs from 'fs';
 import { afterAll, afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { createOpenMeteoSimulator } from '../utils/openMeteoSimulator';
-import { buildLargeTrip, buildStressTrip, buildTripWithMarkers, SyntheticTrip } from '../utils/weatherFanoutWorkload';
+import { buildLargeTrip, buildTripWithMarkers, SyntheticTrip } from '../utils/weatherFanoutWorkload';
 import {
   CLOUDFLARE_ORIGIN_TIMEOUT_MS,
+  batchTodayStrategy,
   driveUntil,
   formatResultsTable,
   perMarkerDateStrategy,
@@ -31,12 +32,22 @@ jest.mock('@/app/lib/unifiedDataService', () => ({
   loadUnifiedTripData: jest.fn(async () => null)
 }));
 
+const SLOW_ROUTE_MODULE = 'weather-bench-slow-origin-route';
+jest.mock(
+  'weather-bench-slow-origin-route',
+  () => ({
+    GET: () => new Promise<Response>(resolve => setTimeout(() => resolve(new Response('late', { status: 200 })), 150_000))
+  }),
+  { virtual: true }
+);
+
 // 12:00 local in Brussels, mid-day UTC: browser (UTC) and server (local) agree on "today".
 const NOW_MS = Date.parse('2026-12-06T11:00:00.000Z');
 
 /** Client strategies the benchmark can measure; the fix registers its own here. */
 const STRATEGIES: Record<string, WeatherClientStrategy> = {
-  [perMarkerDateStrategy.name]: perMarkerDateStrategy
+  [perMarkerDateStrategy.name]: perMarkerDateStrategy,
+  [batchTodayStrategy.name]: batchTodayStrategy
 };
 
 const strategy = STRATEGIES[process.env.WEATHER_BENCH_STRATEGY ?? perMarkerDateStrategy.name];
@@ -156,12 +167,22 @@ describe('weather fan-out harness self-checks', () => {
   });
 
   it('a request still running at 100 s is reported to the client as a Cloudflare 524', async () => {
-    const big = buildStressTrip(NOW_MS, 105);
-    const result = await runScenario({ strategy: perMarkerDateStrategy, trip: big, scenario: 'cold', nowMs: NOW_MS });
+    // A stub origin that answers after 150 s, independent of any server-side deadline in the weather routes.
+    const slowStrategy: WeatherClientStrategy = {
+      name: 'self-check-slow-origin',
+      routes: [{ modulePath: SLOW_ROUTE_MODULE, match: pathname => (pathname === '/slow' ? {} : null) }],
+      load: async ctx => {
+        const res = await ctx.fetch('/slow');
+        ctx.markers.forEach((_, index) => ctx.report(index, res.ok ? { icon: '☀️', temp: 20 } : null));
+      }
+    };
+    const big = buildLargeTrip(NOW_MS);
+    const trip: SyntheticTrip = { ...big, markers: big.markers.slice(0, 3) };
+    const result = await runScenario({ strategy: slowStrategy, trip, scenario: 'cold', nowMs: NOW_MS });
     expect(result.maxClientLatencyMs).toBe(CLOUDFLARE_ORIGIN_TIMEOUT_MS);
-    expect(result.cloudflare524s).toBeGreaterThan(0);
-    expect(result.maxServerLatencyMs).toBeGreaterThan(CLOUDFLARE_ORIGIN_TIMEOUT_MS);
-    expect(result.markersWithoutWeather).toBe(result.cloudflare524s);
+    expect(result.cloudflare524s).toBe(1);
+    expect(result.maxServerLatencyMs).toBe(150_000);
+    expect(result.markersWithoutWeather).toBe(3);
   });
 });
 

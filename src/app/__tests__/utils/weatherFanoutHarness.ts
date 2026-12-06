@@ -17,6 +17,8 @@ import { jest } from '@jest/globals';
 import { NextRequest } from 'next/server';
 import { createOpenMeteoSimulator, OpenMeteoSimulator, OpenMeteoSimulatorOptions, OpenMeteoSimulatorStats } from './openMeteoSimulator';
 import type { SyntheticMarker, SyntheticTrip } from './weatherFanoutWorkload';
+import { TODAY_WEATHER_BATCH_MAX_POINTS, TODAY_WEATHER_PENDING_RETRY_MS } from '@/app/lib/todayWeatherClient';
+import { toWeatherPointKey } from '@/app/lib/weatherPointKey';
 
 export const CLOUDFLARE_ORIGIN_TIMEOUT_MS = 100_000;
 
@@ -85,6 +87,68 @@ export const perMarkerDateStrategy: WeatherClientStrategy = {
   }
 };
 
+export const weatherBatchRoute: RouteBinding = {
+  modulePath: '@/app/api/weather/batch/route',
+  match: pathname => (pathname === '/api/weather/batch' ? {} : null)
+};
+
+type BatchRouteJson = {
+  data?: {
+    results?: Record<string, { conditions?: { icon?: string; description?: string }; temperature?: { average?: number | null } }>;
+    pending?: string[];
+    unavailable?: string[];
+  };
+};
+
+/**
+ * Batched EmbeddableMap behaviour (mirrors `createTodayWeatherStore` in `todayWeatherClient`):
+ * one `/api/weather/batch` GET per ≤200 unique 4 dp point keys (chunks sequential), points listed
+ * as `pending` retried once after `TODAY_WEATHER_PENDING_RETRY_MS`; `unavailable`, failed or
+ * still-pending points end without weather. The store's own retry is fire-and-forget, so the
+ * strategy mirrors its request loop instead of calling it, to know when the page has settled.
+ */
+export const batchTodayStrategy: WeatherClientStrategy = {
+  name: 'batch-today',
+  routes: [weatherBatchRoute, weatherParamsRoute],
+  load: async ctx => {
+    const keysByMarker = ctx.markers.map(marker => toWeatherPointKey(marker.coordinates));
+    const resolved = new Map<string, MarkerWeather>();
+
+    const request = async (pointKeys: string[]): Promise<string[]> => {
+      const pending: string[] = [];
+      for (let i = 0; i < pointKeys.length; i += TODAY_WEATHER_BATCH_MAX_POINTS) {
+        const chunk = pointKeys.slice(i, i + TODAY_WEATHER_BATCH_MAX_POINTS);
+        try {
+          const params = new URLSearchParams({ date: ctx.todayISO, points: chunk.join(';') });
+          const response = await ctx.fetch(`/api/weather/batch?${params.toString()}`);
+          if (!response.ok) continue;
+          const json = (await response.json()) as BatchRouteJson;
+          Object.entries(json.data?.results ?? {}).forEach(([key, weather]) => {
+            const block = { icon: weather.conditions?.icon || '⛅', temp: weather.temperature?.average ?? null, description: weather.conditions?.description };
+            resolved.set(key, block);
+            keysByMarker.forEach((markerKey, index) => {
+              if (markerKey === key) ctx.report(index, block);
+            });
+          });
+          if (Array.isArray(json.data?.pending)) pending.push(...json.data.pending);
+        } catch {
+          // Mirrors the client: a failed chunk leaves its markers without weather.
+        }
+      }
+      return pending;
+    };
+
+    const pending = await request(Array.from(new Set(keysByMarker)));
+    if (pending.length > 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, TODAY_WEATHER_PENDING_RETRY_MS));
+      await request(pending);
+    }
+    keysByMarker.forEach((key, index) => {
+      if (!resolved.has(key)) ctx.report(index, null);
+    });
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Virtual clock driver
 
@@ -121,6 +185,19 @@ export async function driveUntil(done: () => boolean, maxVirtualMs: number, labe
   }
 }
 
+/** Drive until `done()` holds and no fake timers or real I/O remain (background work outliving its handler). */
+async function driveUntilIdle(done: () => boolean, maxVirtualMs: number, label: string): Promise<void> {
+  for (;;) {
+    await driveUntil(() => done() && jest.getTimerCount() === 0, maxVirtualMs, label);
+    let quiet = 0;
+    while (quiet < 5 && jest.getTimerCount() === 0) {
+      await realImmediate();
+      quiet = hasPendingIo() ? 0 : quiet + 1;
+    }
+    if (jest.getTimerCount() === 0 && done()) return;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Scenarios
 
@@ -152,7 +229,7 @@ export type ScenarioResult = {
   markersWithoutWeather: number;
   upstreamDuringLoad: OpenMeteoSimulatorStats;
   upstreamTotal: OpenMeteoSimulatorStats;
-  /** Virtual ms from page load until server-side work (handlers, preloader) drained. */
+  /** Virtual ms from page load until server-side work (handlers, preloader, abandoned upstream fetches) drained. */
   drainMs: number;
   maxWeightedInAnyWindow: number;
   /** Upstream requests (from page load on) whose exact URL had already been answered 200 earlier: missing coalescing/caching. */
@@ -296,7 +373,8 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
 
     if (scenario === 'warm') {
       const prime = startPageLoad(strategy, modules, trip);
-      await driveUntil(() => prime.done() && prime.serverPending.size === 0, maxVirtualMs, 'warm-prime');
+      // Wait for abandoned background work too (server deadlines answer before upstream fetches finish).
+      await driveUntilIdle(() => prime.done() && prime.serverPending.size === 0, maxVirtualMs, 'warm-prime');
       jest.setSystemTime(Date.now() + (options.warmGapMs ?? 10 * 60 * 1000));
     }
 
@@ -317,7 +395,8 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
     const pageSettledMs = Date.now() - t0;
     const upstreamDuringLoad = sim.statsSince(mark);
 
-    await driveUntil(() => preloaderDone && page.serverPending.size === 0, maxVirtualMs, `${scenario}-drain`);
+    // Drain includes upstream work that outlives its handler (deadline responses, background warm-up).
+    await driveUntilIdle(() => preloaderDone && page.serverPending.size === 0, maxVirtualMs, `${scenario}-drain`);
     const drainMs = Date.now() - t0;
 
     const withWeather = page.outcomes.filter(o => o?.weather);
