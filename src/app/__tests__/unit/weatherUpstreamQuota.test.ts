@@ -239,3 +239,60 @@ describe('configurable per-process budgets', () => {
     }
   });
 });
+
+describe('incomplete results are never cached', () => {
+  function cacheFiles(): string[] {
+    const dir = path.join(tempDir, 'weather');
+    return fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => f.endsWith('.json')) : [];
+  }
+
+  async function settle(promise: Promise<unknown>): Promise<unknown> {
+    let outcome: unknown = 'unsettled';
+    void promise.then(value => {
+      outcome = value;
+    }, (error: unknown) => {
+      outcome = error;
+    });
+    await driveUntil(() => outcome !== 'unsettled', 10 * 60_000, 'incomplete');
+    return outcome;
+  }
+
+  it('aborts a historical average cut short by the quota (3 of 10 years) without caching it', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    // Far-future stay: no forecast coverage, so the range falls back to a 10-year average.
+    const yearWeight = weatherServiceTestUtils.upstreamRequestWeight(
+      weatherServiceTestUtils.buildOpenMeteoDailyUrl([10], [20], '2025-08-01', '2025-08-03', 'archive')
+    );
+    weatherServiceTestUtils.recordUpstreamWeightForTests(
+      weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_DAY - 3 * yearWeight,
+      NOW_MS - 2 * 60 * 60_000
+    );
+    const outcome = await settle(weatherService.getWeatherForLocation({
+      id: 'far', name: 'Far', coordinates: [10, 20],
+      date: new Date('2027-08-01T12:00:00Z'), endDate: new Date('2027-08-03T12:00:00Z')
+    } as never));
+    expect(sim.stats().httpRequests).toBe(3);
+    expect(outcome).toBeInstanceOf(UpstreamQuotaExhaustedError);
+    expect(cacheFiles()).toEqual([]);
+  });
+
+  it('does not persist a range whose forecast part was refused after the archive part succeeded', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    const archiveWeight = weatherServiceTestUtils.upstreamRequestWeight(
+      weatherServiceTestUtils.buildOpenMeteoDailyUrl([10], [20], '2026-11-20', '2026-12-01', 'archive')
+    );
+    weatherServiceTestUtils.recordUpstreamWeightForTests(
+      weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_DAY - archiveWeight,
+      NOW_MS - 2 * 60 * 60_000
+    );
+    const outcome = await settle(weatherService.getWeatherForLocation({
+      id: 'mixed', name: 'Mixed', coordinates: [10, 20],
+      date: new Date('2026-11-20T12:00:00Z'), endDate: new Date('2026-12-08T12:00:00Z')
+    } as never));
+    expect(sim.stats().httpRequests).toBe(1);
+    expect(outcome).toBeInstanceOf(UpstreamQuotaExhaustedError);
+    expect(cacheFiles()).toEqual([]);
+  });
+});
