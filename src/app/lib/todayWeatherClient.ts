@@ -115,3 +115,39 @@ export function createTodayWeatherStore({
     }
   };
 }
+
+/** The part of a Leaflet marker that popup weather binding needs. */
+export type PopupWeatherMarker = {
+  on: (type: 'add' | 'remove', fn: () => void) => unknown;
+  setPopupContent: (content: string) => unknown;
+};
+
+/**
+ * Keeps a marker's popup in step with today's weather while the marker is on the map. Hiding a
+ * layer removes its markers, so the subscription is dropped on `remove` and restored on `add`
+ * (re-rendering from the store, which may have received weather while the marker was hidden).
+ */
+export function bindPopupTodayWeather(
+  marker: PopupWeatherMarker,
+  store: Pick<TodayWeatherStore, 'subscribe'>,
+  pointKey: string,
+  renderPopup: () => string
+): void {
+  let unsubscribe: (() => void) | null = null;
+  const refresh = (): void => {
+    marker.setPopupContent(renderPopup());
+  };
+  const subscribe = (): void => {
+    if (unsubscribe) return;
+    unsubscribe = store.subscribe(pointKey, refresh);
+  };
+  subscribe();
+  marker.on('add', () => {
+    subscribe();
+    refresh();
+  });
+  marker.on('remove', () => {
+    unsubscribe?.();
+    unsubscribe = null;
+  });
+}

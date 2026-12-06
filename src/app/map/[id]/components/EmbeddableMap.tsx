@@ -12,7 +12,7 @@ import { getRouteStyle, transportationConfig } from '@/app/lib/routeUtils';
 import { getLeafMapRouteSegments, resolveMapRouteSegmentPoints } from '@/app/lib/mapRouteDisplay';
 import type { MapTravelData } from '@/app/types';
 import { toWeatherPointKey } from '@/app/lib/weatherPointKey';
-import { createTodayWeatherStore, type TodayWeatherBlock } from '@/app/lib/todayWeatherClient';
+import { bindPopupTodayWeather, createTodayWeatherStore, type TodayWeatherBlock } from '@/app/lib/todayWeatherClient';
 import {
   attachMarkerKeyHandlers,
   buildLocationAriaLabel,
@@ -912,10 +912,7 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
       const renderPopup = () => generatePopupHTML(location, wikipediaData, todayWeather.get(pointKey));
       marker.bindPopup(renderPopup(), { maxWidth: 400, className: 'wikipedia-popup' });
 
-      const unsubscribeWeather = todayWeather.subscribe(pointKey, () => {
-        marker.setPopupContent(renderPopup());
-      });
-      marker.once('remove', unsubscribeWeather);
+      bindPopupTodayWeather(marker, todayWeather, pointKey, renderPopup);
 
       try {
         const wikipediaParams = new URLSearchParams({

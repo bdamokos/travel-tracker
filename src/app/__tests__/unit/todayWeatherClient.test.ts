@@ -1,4 +1,4 @@
-import { createTodayWeatherStore } from '@/app/lib/todayWeatherClient';
+import { bindPopupTodayWeather, createTodayWeatherStore, type PopupWeatherMarker } from '@/app/lib/todayWeatherClient';
 
 type BatchBody = { data: { results: Record<string, unknown>; pending: string[] } };
 
@@ -112,5 +112,58 @@ describe('createTodayWeatherStore', () => {
     unsubscribe();
     await store.load([A]);
     expect(listener).not.toHaveBeenCalled();
+  });
+});
+
+describe('bindPopupTodayWeather', () => {
+  type FakeMarker = PopupWeatherMarker & { emit: (type: 'add' | 'remove') => void; contents: string[] };
+
+  function fakeMarker(): FakeMarker {
+    const handlers: Record<string, Array<() => void>> = {};
+    const contents: string[] = [];
+    return {
+      contents,
+      on: (type, fn) => {
+        (handlers[type] ??= []).push(fn);
+      },
+      setPopupContent: content => {
+        contents.push(content);
+      },
+      emit: type => {
+        (handlers[type] ?? []).forEach(fn => fn());
+      }
+    };
+  }
+
+  it('keeps updating the popup after its layer is hidden and shown again', async () => {
+    let call = 0;
+    const fetchImpl = jest.fn(async () => jsonResponse({
+      data: { results: { [A]: weather(++call === 1 ? 10 : 20) }, pending: [] }
+    }));
+    const store = createTodayWeatherStore({ date: '2026-12-06', fetchImpl: fetchImpl as unknown as typeof fetch });
+    const marker = fakeMarker();
+    const render = (): string => `temp:${store.get(A)?.temp ?? 'none'}`;
+    bindPopupTodayWeather(marker, store, A, render);
+
+    marker.emit('remove');
+    await store.load([A]);
+    expect(marker.contents).toEqual([]);
+
+    marker.emit('add');
+    expect(marker.contents.at(-1)).toBe('temp:10');
+
+    await store.load([A]);
+    expect(marker.contents.at(-1)).toBe('temp:20');
+  });
+
+  it('does not subscribe twice when added while already subscribed', async () => {
+    const fetchImpl = jest.fn(async () => jsonResponse({ data: { results: { [A]: weather(5) }, pending: [] } }));
+    const store = createTodayWeatherStore({ date: '2026-12-06', fetchImpl: fetchImpl as unknown as typeof fetch });
+    const marker = fakeMarker();
+    bindPopupTodayWeather(marker, store, A, () => 'x');
+    marker.emit('add');
+    marker.contents.length = 0;
+    await store.load([A]);
+    expect(marker.contents).toHaveLength(1);
   });
 });
