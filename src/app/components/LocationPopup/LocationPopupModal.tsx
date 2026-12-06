@@ -77,8 +77,8 @@ export default function LocationPopupModal({
   const arrivalLocation = isTransition ? (data?.day.locations?.[1] ?? null) : null;
   
   // Fetch Weather data for departure/arrival
-  const { data: departureWeather, loading: departureWeatherLoading } = useWeather(departureLocation);
-  const { data: arrivalWeather, loading: arrivalWeatherLoading } = useWeather(arrivalLocation);
+  const { data: departureWeather, loading: departureWeatherLoading, error: departureWeatherError } = useWeather(departureLocation);
+  const { data: arrivalWeather, loading: arrivalWeatherLoading, error: arrivalWeatherError } = useWeather(arrivalLocation);
 
   // Fetch Wikipedia data for departure location
   const { 
@@ -321,12 +321,18 @@ export default function LocationPopupModal({
                     {!departureWeather && departureWeatherLoading && (
                       <div className="text-xs text-gray-500">Loading weather…</div>
                     )}
+                    {!departureWeather && !departureWeatherLoading && departureWeatherError && (
+                      <div role="status" className="text-xs text-gray-600 dark:text-gray-300">Weather is unavailable right now.</div>
+                    )}
                   </>
                 ) : (
                   <>
                     {arrivalWeather && <WeatherSummary summary={arrivalWeather} />}
                     {!arrivalWeather && arrivalWeatherLoading && (
                       <div className="text-xs text-gray-500">Loading weather…</div>
+                    )}
+                    {!arrivalWeather && !arrivalWeatherLoading && arrivalWeatherError && (
+                      <div role="status" className="text-xs text-gray-600 dark:text-gray-300">Weather is unavailable right now.</div>
                     )}
                   </>
                 )}
@@ -337,6 +343,9 @@ export default function LocationPopupModal({
               {departureWeather && <WeatherSummary summary={departureWeather} />}
               {!departureWeather && departureWeatherLoading && (
                 <div className="text-xs text-gray-500">Loading weather…</div>
+              )}
+              {!departureWeather && !departureWeatherLoading && departureWeatherError && (
+                <div role="status" className="text-xs text-gray-600 dark:text-gray-300">Weather is unavailable right now.</div>
               )}
             </div>
           )}

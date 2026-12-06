@@ -4,12 +4,57 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Location } from '@/app/types';
 import { WeatherSummary, WeatherAPIResponse, WeatherData } from '@/app/types/weather';
 
-export function useWeather(location: Location | null) {
+/** /api/weather/location answers 503 + Retry-After while upstream work is still filling the cache. */
+export const WEATHER_UNAVAILABLE_MAX_RETRIES = 3;
+const DEFAULT_RETRY_AFTER_MS = 10_000;
+const MIN_RETRY_AFTER_MS = 1_000;
+const MAX_RETRY_AFTER_MS = 30_000;
+
+function retryDelayMs(response: Response): number {
+  const raw = response.headers.get('retry-after');
+  let ms = DEFAULT_RETRY_AFTER_MS;
+  if (raw) {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds)) {
+      ms = seconds * 1000;
+    } else {
+      const at = Date.parse(raw);
+      if (Number.isFinite(at)) ms = at - Date.now();
+    }
+  }
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, ms));
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort(): void {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export type UseWeatherResult = {
+  data: WeatherSummary | null;
+  loading: boolean;
+  error: string | null;
+  refetch: () => Promise<void>;
+};
+
+export function useWeather(location: Location | null): UseWeatherResult {
   const [data, setData] = useState<WeatherSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const locationId = location?.id;
 
   const url = useMemo(() => {
     if (!location) return null;
@@ -46,7 +91,12 @@ export function useWeather(location: Location | null) {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(url, { signal: controller.signal, cache: 'no-store' });
+      let res = await fetch(url, { signal: controller.signal, cache: 'no-store' });
+      // 503 means the server is still fetching: wait as asked (bounded) and retry the same range.
+      for (let attempt = 0; res.status === 503 && attempt < WEATHER_UNAVAILABLE_MAX_RETRIES; attempt++) {
+        await abortableDelay(retryDelayMs(res), controller.signal);
+        res = await fetch(url, { signal: controller.signal, cache: 'no-store' });
+      }
       const json: WeatherAPIResponse = await res.json();
 
       if (json.success && json.data) {
@@ -78,29 +128,8 @@ export function useWeather(location: Location | null) {
         }
 
         setData(base);
-      } else if (todayUrl) {
-        // Fallback: if range failed, try to at least show today's single-day weather
-        try {
-          const tRes = await fetch(todayUrl, { signal: controller.signal, cache: 'no-store' });
-          const tJson: { success: boolean; data?: { dailyWeather?: WeatherData[] }; error?: string } = await tRes.json();
-          const today = tJson?.data?.dailyWeather?.[0];
-          if (tJson.success && today) {
-            const todayISO = today.date;
-            const summary: WeatherSummary = {
-              locationId,
-              startDate: todayISO,
-              endDate: todayISO,
-              dailyWeather: [today],
-              summary: { averageTemp: today.temperature.average, totalPrecipitation: today.precipitation.total, predominantCondition: today.conditions.description }
-            };
-            setData(summary);
-          } else {
-            setError(tJson.error || json.error || 'Failed to fetch weather');
-          }
-        } catch (e) {
-          setError(e instanceof Error ? e.message : 'Network error');
-        }
       } else {
+        // Never present today's single-day weather as the stay summary for a failed range.
         setError(json.error || 'Failed to fetch weather');
       }
     } catch (e) {
@@ -109,9 +138,13 @@ export function useWeather(location: Location | null) {
       }
       setError(e instanceof Error ? e.message : 'Network error');
     } finally {
-      setLoading(false);
+      // A superseded request must not clear the loading state of its replacement.
+      if (abortRef.current === controller) setLoading(false);
     }
-  }, [url, todayUrl, locationId]);
+  }, [url, todayUrl]);
+
+  // Stop pending requests and retry waits when the component unmounts.
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   // Clear previous data immediately when switching locations/URL to avoid stale display
   useEffect(() => {
