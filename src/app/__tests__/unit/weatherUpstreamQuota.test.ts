@@ -324,3 +324,55 @@ describe('warm-up keeps far-future climatology', () => {
     expect(second!.dailyWeather.map(d => d.date)).toEqual(first!.dailyWeather.map(d => d.date));
   });
 });
+
+describe('minute budget priority', () => {
+  function oneLocationUrl(lat: number): string {
+    return weatherServiceTestUtils.buildOpenMeteoDailyUrl([lat], [lat + 1], TODAY, TODAY, 'forecast');
+  }
+
+  it('lets a weight-1 interactive request overtake a quota-blocked background request', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    const minuteCap = weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_MINUTE;
+    // Spend most of this minute; the 50-location background request no longer fits.
+    weatherServiceTestUtils.recordUpstreamWeightForTests(minuteCap - 10, NOW_MS - 1_000);
+    let backgroundDoneAt = 0;
+    void weatherServiceTestUtils.rateLimitedFetch(fiftyLocationUrl(), 'background').then(() => {
+      backgroundDoneAt = Date.now();
+    });
+    // Let the pump start its quota wait before the interactive request arrives.
+    for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(weatherServiceTestUtils.upstreamQueueLength()).toBe(1);
+    const interactiveStart = Date.now();
+    let interactiveDoneAt = 0;
+    void weatherServiceTestUtils.rateLimitedFetch(oneLocationUrl(5), 'interactive').then(() => {
+      interactiveDoneAt = Date.now();
+    });
+    await driveUntil(() => interactiveDoneAt > 0, 120_000, 'interactive');
+    expect(interactiveDoneAt - interactiveStart).toBeLessThan(3_000);
+    expect(backgroundDoneAt).toBe(0);
+    await driveUntil(() => backgroundDoneAt > 0, 120_000, 'background');
+  });
+
+  it('reserves part of each minute for interactive work', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    const minuteCap = weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_MINUTE;
+    const backgroundCap = Math.floor(minuteCap * weatherModule.BACKGROUND_MINUTE_BUDGET_SHARE);
+    expect(backgroundCap).toBeLessThan(minuteCap);
+    weatherServiceTestUtils.recordUpstreamWeightForTests(backgroundCap, NOW_MS - 1_000);
+    let backgroundDone = false;
+    void weatherServiceTestUtils.rateLimitedFetch(oneLocationUrl(1), 'background').then(() => {
+      backgroundDone = true;
+    });
+    let interactiveDone = false;
+    void weatherServiceTestUtils.rateLimitedFetch(oneLocationUrl(2), 'interactive').then(() => {
+      interactiveDone = true;
+    });
+    await driveUntil(() => interactiveDone, 10_000, 'interactive with headroom');
+    expect(backgroundDone).toBe(false);
+    await driveUntil(() => backgroundDone, 120_000, 'background after window');
+    expect(Date.now()).toBeGreaterThanOrEqual(NOW_MS + 59_000);
+  });
+});

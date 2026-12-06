@@ -299,19 +299,51 @@ function upstreamRequestWeight(url: string): number {
  * Checks the hour/day caps (throwing when exhausted) and returns how long to wait until the
  * per-minute window has room for `weight`.
  */
-function upstreamQuotaWaitMs(weight: number, now: number): number {
+function upstreamQuotaWaitMs(weight: number, now: number, minuteLimit: number = UPSTREAM_WEIGHTED_CALLS_PER_MINUTE): number {
   pruneUpstreamCallLedger(now);
   if (weightedCallsSince(now - DAY_MS) + weight > UPSTREAM_WEIGHTED_CALLS_PER_DAY) throw new UpstreamQuotaExhaustedError('day');
   if (weightedCallsSince(now - HOUR_MS) + weight > UPSTREAM_WEIGHTED_CALLS_PER_HOUR) throw new UpstreamQuotaExhaustedError('hour');
-  const effective = Math.min(weight, UPSTREAM_WEIGHTED_CALLS_PER_MINUTE);
+  const effective = Math.min(weight, minuteLimit);
   let used = weightedCallsSince(now - MINUTE_MS);
-  if (used + effective <= UPSTREAM_WEIGHTED_CALLS_PER_MINUTE) return 0;
+  if (used + effective <= minuteLimit) return 0;
   for (const entry of upstreamCallLedger) {
     if (entry.at <= now - MINUTE_MS) continue;
     used -= entry.weight;
-    if (used + effective <= UPSTREAM_WEIGHTED_CALLS_PER_MINUTE) return Math.max(1, entry.at + MINUTE_MS - now + 1);
+    if (used + effective <= minuteLimit) return Math.max(1, entry.at + MINUTE_MS - now + 1);
   }
   return MINUTE_MS;
+}
+
+/**
+ * Share of the per-minute budget background work may use, so interactive requests always find
+ * headroom instead of waiting behind preloader traffic.
+ */
+export const BACKGROUND_MINUTE_BUDGET_SHARE = 0.7;
+
+function minuteLimitFor(priority: WeatherFetchPriority): number {
+  return priority === 'interactive'
+    ? UPSTREAM_WEIGHTED_CALLS_PER_MINUTE
+    : Math.max(1, Math.floor(UPSTREAM_WEIGHTED_CALLS_PER_MINUTE * BACKGROUND_MINUTE_BUDGET_SHARE));
+}
+
+/** Resolves the pump's current interruptible wait (a new request or a priority promotion). */
+let wakeUpstreamPump: (() => void) | null = null;
+
+function notifyUpstreamPump(): void {
+  const wake = wakeUpstreamPump;
+  wakeUpstreamPump = null;
+  wake?.();
+}
+
+async function interruptibleSleep(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await new Promise<void>(resolve => {
+    wakeUpstreamPump = resolve;
+    timer = setTimeout(resolve, ms);
+  });
+  if (timer !== undefined) clearTimeout(timer);
+  wakeUpstreamPump = null;
 }
 
 let upstreamQueue: QueuedUpstreamRequest[] = [];
@@ -326,16 +358,41 @@ let upstreamPumpRunning = false;
 function rateLimitedFetch(url: string, priority?: WeatherFetchPriority | WeatherPriorityRef): Promise<Response> {
   return new Promise<Response>((resolve, reject) => {
     upstreamQueue.push({ url, priorityRef: toPriorityRef(priority), attempt: 0, resolve, reject });
+    notifyUpstreamPump();
     void runUpstreamPump();
   });
 }
 
-function takeNextUpstreamRequest(): QueuedUpstreamRequest | undefined {
-  if (upstreamQueue.length === 0) return undefined;
-  const interactiveIdx = upstreamQueue.findIndex(item => item.priorityRef.priority === 'interactive');
-  const idx = interactiveIdx === -1 ? 0 : interactiveIdx;
-  const [next] = upstreamQueue.splice(idx, 1);
-  return next;
+/**
+ * Picks the first request (interactive before background, FIFO within each class) whose weight
+ * fits its minute budget now. Requests over the hour/day caps are rejected on the way. Returns
+ * the shortest wait until something fits when nothing does.
+ */
+function takeNextUpstreamRequest(now: number): { next: QueuedUpstreamRequest; weight: number } | { waitMs: number } | null {
+  const ordered = [
+    ...upstreamQueue.filter(item => item.priorityRef.priority === 'interactive'),
+    ...upstreamQueue.filter(item => item.priorityRef.priority !== 'interactive')
+  ];
+  if (ordered.length === 0) return null;
+  let minWait = Number.POSITIVE_INFINITY;
+  for (const item of ordered) {
+    const weight = upstreamRequestWeight(item.url);
+    let waitMs: number;
+    try {
+      waitMs = upstreamQuotaWaitMs(weight, now, minuteLimitFor(item.priorityRef.priority));
+    } catch (error) {
+      log('rateLimitedFetch:quota-exhausted', { url: item.url, weight, error: (error as Error).message });
+      upstreamQueue.splice(upstreamQueue.indexOf(item), 1);
+      item.reject(error);
+      continue;
+    }
+    if (waitMs === 0) {
+      upstreamQueue.splice(upstreamQueue.indexOf(item), 1);
+      return { next: item, weight };
+    }
+    minWait = Math.min(minWait, waitMs);
+  }
+  return Number.isFinite(minWait) ? { waitMs: minWait } : null;
 }
 
 async function waitForUpstreamSlot(): Promise<void> {
@@ -355,23 +412,15 @@ async function runUpstreamPump(): Promise<void> {
       // Pick only after spacing/backoff so requests queued meanwhile compete by priority.
       await waitForUpstreamSlot();
       if (upstreamQueue !== queueAtStart) return; // reset by tests
-      const next = takeNextUpstreamRequest();
-      if (!next) return;
-      const weight = upstreamRequestWeight(next.url);
-      let quotaWaitMs: number;
-      try {
-        quotaWaitMs = upstreamQuotaWaitMs(weight, Date.now());
-      } catch (error) {
-        log('rateLimitedFetch:quota-exhausted', { url: next.url, weight, error: (error as Error).message });
-        next.reject(error);
+      const picked = takeNextUpstreamRequest(Date.now());
+      if (!picked) continue; // everything left was over the hour/day caps
+      if ('waitMs' in picked) {
+        // Wake early when a request arrives or is promoted: it may fit where the queued ones do not.
+        log('rateLimitedFetch:minute-quota-wait', { waitMs: picked.waitMs });
+        await interruptibleSleep(picked.waitMs);
         continue;
       }
-      if (quotaWaitMs > 0) {
-        log('rateLimitedFetch:minute-quota-wait', { weight, waitMs: quotaWaitMs });
-        upstreamQueue.unshift(next);
-        await sleep(quotaWaitMs);
-        continue;
-      }
+      const { next, weight } = picked;
       upstreamCallLedger.push({ at: Date.now(), weight });
       try {
         const response = await performUpstreamAttempt(next.url, next.attempt);
@@ -474,7 +523,10 @@ type InFlightFetch = {
  * fetches propagate so joiners do not serve an empty result as success.
  */
 function joinInFlight(entry: InFlightFetch, priority: WeatherFetchPriority): Promise<WeatherData[]> {
-  if (priority === 'interactive') entry.priorityRef.priority = 'interactive';
+  if (priority === 'interactive' && entry.priorityRef.priority !== 'interactive') {
+    entry.priorityRef.priority = 'interactive';
+    notifyUpstreamPump();
+  }
   return entry.includesFallbacks ? entry.promise : entry.promise.catch((): WeatherData[] => []);
 }
 
@@ -521,6 +573,7 @@ function resetRateLimitStateForTests(): void {
   rateLimitBackoffUntil = 0;
   upstreamQueue = [];
   upstreamPumpRunning = false;
+  notifyUpstreamPump();
   inFlightFetches.clear();
 }
 
