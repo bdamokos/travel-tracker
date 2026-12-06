@@ -28,6 +28,18 @@ interface LocationPopupModalProps {
   isAdminView?: boolean;
 }
 
+/**
+ * Always mounted (empty until needed) so screen readers announce the message when its text changes;
+ * live regions inserted together with their text are often not announced.
+ */
+function WeatherUnavailableStatus({ unavailable }: { unavailable: boolean }) {
+  return (
+    <div role="status" className="text-xs text-gray-600 dark:text-gray-300">
+      {unavailable ? 'Weather is unavailable right now.' : ''}
+    </div>
+  );
+}
+
 export default function LocationPopupModal({
   isOpen,
   onClose,
@@ -79,6 +91,9 @@ export default function LocationPopupModal({
   // Fetch Weather data for departure/arrival
   const { data: departureWeather, loading: departureWeatherLoading, error: departureWeatherError } = useWeather(departureLocation);
   const { data: arrivalWeather, loading: arrivalWeatherLoading, error: arrivalWeatherError } = useWeather(arrivalLocation);
+
+  const departureWeatherUnavailable = !departureWeather && !departureWeatherLoading && Boolean(departureWeatherError);
+  const arrivalWeatherUnavailable = !arrivalWeather && !arrivalWeatherLoading && Boolean(arrivalWeatherError);
 
   // Fetch Wikipedia data for departure location
   const { 
@@ -321,9 +336,6 @@ export default function LocationPopupModal({
                     {!departureWeather && departureWeatherLoading && (
                       <div className="text-xs text-gray-500">Loading weather…</div>
                     )}
-                    {!departureWeather && !departureWeatherLoading && departureWeatherError && (
-                      <div role="status" className="text-xs text-gray-600 dark:text-gray-300">Weather is unavailable right now.</div>
-                    )}
                   </>
                 ) : (
                   <>
@@ -331,11 +343,11 @@ export default function LocationPopupModal({
                     {!arrivalWeather && arrivalWeatherLoading && (
                       <div className="text-xs text-gray-500">Loading weather…</div>
                     )}
-                    {!arrivalWeather && !arrivalWeatherLoading && arrivalWeatherError && (
-                      <div role="status" className="text-xs text-gray-600 dark:text-gray-300">Weather is unavailable right now.</div>
-                    )}
                   </>
                 )}
+                <WeatherUnavailableStatus
+                  unavailable={activeTab === 'departure' ? departureWeatherUnavailable : arrivalWeatherUnavailable}
+                />
               </div>
             </div>
           ) : (
@@ -344,9 +356,7 @@ export default function LocationPopupModal({
               {!departureWeather && departureWeatherLoading && (
                 <div className="text-xs text-gray-500">Loading weather…</div>
               )}
-              {!departureWeather && !departureWeatherLoading && departureWeatherError && (
-                <div role="status" className="text-xs text-gray-600 dark:text-gray-300">Weather is unavailable right now.</div>
-              )}
+              <WeatherUnavailableStatus unavailable={departureWeatherUnavailable} />
             </div>
           )}
         </div>
