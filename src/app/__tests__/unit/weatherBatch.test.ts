@@ -1,0 +1,211 @@
+/**
+ * @jest-environment node
+ */
+
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { formatISO } from 'date-fns';
+
+type WeatherModule = typeof import('@/app/services/weatherService');
+
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weather-batch-test-'));
+const originalTestDataDir = process.env.TEST_DATA_DIR;
+process.env.TEST_DATA_DIR = tempDir;
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const weatherModule: WeatherModule = require('@/app/services/weatherService');
+const { weatherService, weatherServiceTestUtils } = weatherModule;
+
+const todayISO = formatISO(new Date(), { representation: 'date' });
+
+function dailyPayload(dayISO: string, tmax: number, tmin: number, code = 0): Record<string, unknown> {
+  return {
+    daily: {
+      time: [dayISO],
+      temperature_2m_max: [tmax],
+      temperature_2m_min: [tmin],
+      precipitation_sum: [0.4],
+      precipitation_probability_mean: [20],
+      windspeed_10m_max: [11],
+      winddirection_10m_dominant: [180],
+      weathercode: [code],
+      cloudcover_mean: [40]
+    }
+  };
+}
+
+function urlCoordinates(url: string): { latitudes: string[]; longitudes: string[] } {
+  const params = new URL(url).searchParams;
+  return {
+    latitudes: (params.get('latitude') ?? '').split(','),
+    longitudes: (params.get('longitude') ?? '').split(',')
+  };
+}
+
+/** Simulated Open-Meteo: answers single-location requests with an object, multi-location with an array. */
+function installOpenMeteoMock(options: { status?: number } = {}): jest.Mock {
+  const mock = jest.fn(async (input: RequestInfo | URL): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (options.status && options.status !== 200) {
+      return new Response('{}', { status: options.status });
+    }
+    const params = new URL(url).searchParams;
+    const day = params.get('start_date') ?? todayISO;
+    const { latitudes } = urlCoordinates(url);
+    const payloads = latitudes.map((lat, idx) => dailyPayload(day, Number(lat) + 10, Number(lat), idx % 3));
+    const body = payloads.length === 1 ? payloads[0] : payloads;
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  global.fetch = mock as unknown as typeof fetch;
+  return mock;
+}
+
+function clearWeatherCache(): void {
+  fs.rmSync(path.join(tempDir, 'weather'), { recursive: true, force: true });
+}
+
+const originalFetch = global.fetch;
+
+beforeEach(() => {
+  clearWeatherCache();
+  weatherServiceTestUtils.resetRateLimitStateForTests();
+  jest.spyOn(console, 'log').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  jest.restoreAllMocks();
+  global.fetch = originalFetch;
+});
+
+afterAll(() => {
+  fs.rmSync(tempDir, { recursive: true, force: true });
+  if (originalTestDataDir === undefined) {
+    delete process.env.TEST_DATA_DIR;
+  } else {
+    process.env.TEST_DATA_DIR = originalTestDataDir;
+  }
+});
+
+describe('Open-Meteo row mapping', () => {
+  it('maps a daily payload into WeatherData', () => {
+    const now = new Date();
+    const rows = weatherServiceTestUtils.mapOpenMeteoDailyRows(dailyPayload(todayISO, 20, 10, 3), [47.5, 19.04], 'forecast', now);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: `47.5000_19.0400_${todayISO}`,
+      date: todayISO,
+      coordinates: [47.5, 19.04],
+      temperature: { min: 10, max: 20, average: 15 },
+      precipitation: { total: 0.4, probability: 20 },
+      wind: { speed: 11, direction: 180 },
+      conditions: { description: 'Overcast', code: 3, cloudCover: 40, humidity: null },
+      isForecast: true,
+      isHistorical: false,
+      dataSource: 'open-meteo',
+      fetchedAt: now.toISOString()
+    });
+    expect(rows[0].expiresAt).toBe(new Date(now.getTime() + 3600 * 1000).toISOString());
+  });
+
+  it('returns no rows for malformed payloads and nulls non-numeric values', () => {
+    expect(weatherServiceTestUtils.mapOpenMeteoDailyRows(null, [0, 0], 'forecast')).toEqual([]);
+    expect(weatherServiceTestUtils.mapOpenMeteoDailyRows({ daily: 'x' }, [0, 0], 'forecast')).toEqual([]);
+    const rows = weatherServiceTestUtils.mapOpenMeteoDailyRows(
+      { daily: { time: [todayISO], temperature_2m_max: ['hot'], temperature_2m_min: [5] } },
+      [0, 0],
+      'forecast'
+    );
+    expect(rows[0].temperature).toEqual({ min: 5, max: null, average: 5 });
+  });
+
+  it('splits multi-location arrays and wraps single-location objects', () => {
+    const a = dailyPayload(todayISO, 1, 0);
+    const b = dailyPayload(todayISO, 2, 0);
+    expect(weatherServiceTestUtils.splitOpenMeteoLocationPayloads([a, b], 2)).toEqual([a, b]);
+    expect(weatherServiceTestUtils.splitOpenMeteoLocationPayloads(a, 1)).toEqual([a]);
+    expect(weatherServiceTestUtils.splitOpenMeteoLocationPayloads([a], 2)).toBeNull();
+    expect(weatherServiceTestUtils.splitOpenMeteoLocationPayloads(a, 2)).toBeNull();
+  });
+
+  it('builds multi-location forecast URLs', () => {
+    const url = weatherServiceTestUtils.buildOpenMeteoDailyUrl([1.5, -2], [3, 4.25], todayISO, todayISO, 'forecast');
+    expect(url.startsWith('https://api.open-meteo.com/v1/forecast?')).toBe(true);
+    expect(urlCoordinates(url)).toEqual({ latitudes: ['1.5', '-2'], longitudes: ['3', '4.25'] });
+  });
+});
+
+describe('getTodayWeatherBatch', () => {
+  it('fetches all cold points in one upstream request and dedupes by rounded key', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const result = await weatherService.getTodayWeatherBatch([
+      [10.12341, 20.5],
+      [10.12342, 20.50001],
+      [-33.45, -70.66],
+      [40, -3.7]
+    ]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(urlCoordinates(String(fetchMock.mock.calls[0][0])).latitudes).toEqual(['10.1234', '-33.45', '40']);
+    expect(result.date).toBe(todayISO);
+    expect(Object.keys(result.results).sort()).toEqual(['-33.4500,-70.6600', '10.1234,20.5000', '40.0000,-3.7000']);
+    expect(result.results['-33.4500,-70.6600'].temperature.max).toBeCloseTo(-23.45);
+    expect(result.pending).toEqual([]);
+    expect(result.unavailable).toEqual([]);
+  });
+
+  it('shares the single-day cache with getWeatherForDate', async () => {
+    const fetchMock = installOpenMeteoMock();
+    await weatherService.getTodayWeatherBatch([[48.8566, 2.3522]]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const viaDate = await weatherService.getWeatherForDate([48.8566, 2.3522], new Date());
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(viaDate.date).toBe(todayISO);
+    expect(viaDate.temperature.max).toBeCloseTo(58.8566);
+
+    const file = path.join(tempDir, 'weather', `48.8566_2.3522_${todayISO}_${todayISO}.json`);
+    const entry = JSON.parse(fs.readFileSync(file, 'utf-8')) as { summary: { locationId: string; startDate: string; endDate: string } };
+    expect(entry.summary).toMatchObject({ locationId: '48.8566,2.3522', startDate: todayISO, endDate: todayISO });
+  });
+
+  it('serves cache hits locally and requests only the misses', async () => {
+    const fetchMock = installOpenMeteoMock();
+    await weatherService.getTodayWeatherBatch([[1, 1]]);
+    weatherServiceTestUtils.resetRateLimitStateForTests();
+    fetchMock.mockClear();
+
+    const result = await weatherService.getTodayWeatherBatch([[1, 1], [2, 2]]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(urlCoordinates(String(fetchMock.mock.calls[0][0])).latitudes).toEqual(['2']);
+    expect(Object.keys(result.results).sort()).toEqual(['1.0000,1.0000', '2.0000,2.0000']);
+
+    fetchMock.mockClear();
+    const warm = await weatherService.getTodayWeatherBatch([[1, 1], [2, 2]]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(Object.keys(warm.results)).toHaveLength(2);
+  });
+
+  it('chunks misses into requests of at most 50 locations', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const points: Array<[number, number]> = Array.from({ length: 60 }, (_, i) => [i, i]);
+    const result = await weatherService.getTodayWeatherBatch(points);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const sizes = fetchMock.mock.calls.map(call => urlCoordinates(String(call[0])).latitudes.length);
+    expect(sizes).toEqual([50, 10]);
+    expect(Object.keys(result.results)).toHaveLength(60);
+  });
+
+  it('reports unavailable points when the upstream request fails', async () => {
+    installOpenMeteoMock({ status: 500 });
+    const result = await weatherService.getTodayWeatherBatch([[5, 5], [6, 6]]);
+    expect(result.results).toEqual({});
+    expect(result.unavailable.sort()).toEqual(['5.0000,5.0000', '6.0000,6.0000']);
+    expect(fs.existsSync(path.join(tempDir, 'weather', `5.0000_5.0000_${todayISO}_${todayISO}.json`))).toBe(false);
+  });
+
+  it('rejects invalid coordinates', async () => {
+    installOpenMeteoMock();
+    await expect(weatherService.getTodayWeatherBatch([[91, 0]])).rejects.toThrow('Invalid coordinates');
+  });
+});

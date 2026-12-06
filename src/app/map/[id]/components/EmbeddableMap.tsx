@@ -11,6 +11,8 @@ import { mergeLocationVisits, type MergedLocationVisit } from '@/app/lib/locatio
 import { getRouteStyle, transportationConfig } from '@/app/lib/routeUtils';
 import { getLeafMapRouteSegments, resolveMapRouteSegmentPoints } from '@/app/lib/mapRouteDisplay';
 import type { MapTravelData } from '@/app/types';
+import { toWeatherPointKey } from '@/app/lib/weatherPointKey';
+import { createTodayWeatherStore, type TodayWeatherBlock } from '@/app/lib/todayWeatherClient';
 import {
   attachMarkerKeyHandlers,
   buildLocationAriaLabel,
@@ -52,17 +54,19 @@ const escapeHTML = (value: string) =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#039;');
 
-// Function to generate popup HTML with Wikipedia and Weather data
-const generatePopupHTML = (locationGroup: MergedLocationVisit, wikipediaData?: {
+type WikipediaPopupData = {
   title: string;
   extract: string;
   thumbnail?: { source: string };
   url: string;
-}, weatherData?: {
-  icon: string;
-  temp?: number | null;
-  description?: string;
-}) => {
+};
+
+// Function to generate popup HTML with Wikipedia and Weather data
+const generatePopupHTML = (
+  locationGroup: MergedLocationVisit,
+  wikipediaData?: WikipediaPopupData,
+  weatherData?: TodayWeatherBlock
+): string => {
   const isDarkMode = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
   const popupStyles = isDarkMode
     ? 'background-color: #374151; color: #f9fafb; border: 1px solid #4b5563;'
@@ -898,10 +902,20 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
       }
     };
 
+    let isDisposed = false;
+    const todayWeather = createTodayWeatherStore({ date: new Date().toISOString().slice(0, 10) });
+    void todayWeather.load(mergedLocations.map(location => toWeatherPointKey(location.coordinates)));
+
     const attachPopupAndEnrich = async (marker: L.Marker, location: GroupItem) => {
-      // Generate initial popup content
-      const initialPopupContent = generatePopupHTML(location);
-      marker.bindPopup(initialPopupContent, { maxWidth: 400, className: 'wikipedia-popup' });
+      const pointKey = toWeatherPointKey(location.coordinates);
+      let wikipediaData: WikipediaPopupData | undefined;
+      const renderPopup = () => generatePopupHTML(location, wikipediaData, todayWeather.get(pointKey));
+      marker.bindPopup(renderPopup(), { maxWidth: 400, className: 'wikipedia-popup' });
+
+      const unsubscribeWeather = todayWeather.subscribe(pointKey, () => {
+        marker.setPopupContent(renderPopup());
+      });
+      marker.once('remove', unsubscribeWeather);
 
       try {
         const wikipediaParams = new URLSearchParams({
@@ -915,30 +929,12 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
         }
         const wikipediaLocationName = location.name.trim() || location.name;
         const response = await fetch(`/api/wikipedia/${encodeURIComponent(wikipediaLocationName)}?${wikipediaParams.toString()}`);
-        if (response.ok) {
+        if (response.ok && !isDisposed) {
           const wikipediaResponse = await response.json();
-          // Weather fetch (always today's weather at this location)
-          let weatherBlock: { icon: string; temp?: number | null; description?: string } | undefined = undefined;
-          try {
-            const todayISO = new Date().toISOString().slice(0, 10);
-            const wRes = await fetch(`/api/weather/date?lat=${location.coordinates[0]}&lon=${location.coordinates[1]}&date=${todayISO}`);
-            if (wRes.ok) {
-              const wJson: { data?: { dailyWeather?: Array<{ date: string; conditions?: { icon?: string; description?: string }; temperature?: { average?: number | null } }> } } = await wRes.json();
-              const today = wJson?.data?.dailyWeather?.[0];
-              if (today) {
-                weatherBlock = { icon: today.conditions?.icon || '⛅', temp: today.temperature?.average ?? null, description: today.conditions?.description };
-              }
-            }
-          } catch (weatherError) {
-            console.debug('Failed to fetch weather data:', weatherError);
+          if (wikipediaResponse.success && wikipediaResponse.data) {
+            wikipediaData = wikipediaResponse.data;
+            marker.setPopupContent(renderPopup());
           }
-
-          const updatedPopupContent = generatePopupHTML(
-            location,
-            (wikipediaResponse.success && wikipediaResponse.data) ? wikipediaResponse.data : undefined,
-            weatherBlock
-          );
-          marker.setPopupContent(updatedPopupContent);
         }
       } catch (error) {
         console.error('Failed to fetch Wikipedia data for', location.name, error);
@@ -1335,6 +1331,8 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
 
     // Cleanup function
     return () => {
+      isDisposed = true;
+      todayWeather.dispose();
       map.off('zoomend', onViewChange);
       clearAllMarkers();
       if (mapRef.current) {

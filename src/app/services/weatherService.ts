@@ -4,6 +4,7 @@ import { addDays, differenceInCalendarDays, formatISO, isAfter, isBefore, isVali
 import { Location } from '@/app/types';
 import { WeatherData, WeatherSummary } from '@/app/types/weather';
 import { getDataDir } from '@/app/lib/dataDirectory';
+import { roundWeatherCoordinate, toWeatherPointKey } from '@/app/lib/weatherPointKey';
 
 type CacheSources = {
   hasHistoricalAverage: boolean;
@@ -435,11 +436,145 @@ function needsForecastRefresh(summary: WeatherSummary): boolean {
   });
 }
 
+function getCacheSkipReasons(cached: CacheEntry, now: Date): string[] {
+  const todayISO = toISODate(now);
+  const reasons: string[] = [];
+  if (cached.fetchedAt === LEGACY_FETCHED_AT) reasons.push('legacy-entry');
+  if (cached.summary.dailyWeather.length === 0) reasons.push('empty');
+  const todayEntry = cached.summary.dailyWeather.find(d => d.date === todayISO);
+  const isTodayValid = todayEntry ? (!todayEntry.expiresAt || isAfter(parseISO(todayEntry.expiresAt), now)) : true;
+  if (!isTodayValid) reasons.push('expired-today');
+  if (findMissingDates(cached.summary).length > 0) reasons.push('missing-dates');
+  if (needsForecastRefresh(cached.summary)) reasons.push('needs-forecast');
+  return reasons;
+}
+
 function isFreshEmptyCacheEntry(_cached: CacheEntry, _now: Date): boolean {
   // Negative caching for empty weather lookups is disabled.
   void _cached;
   void _now;
   return false;
+}
+
+const OPEN_METEO_DAILY_FIELDS = [
+  'temperature_2m_max',
+  'temperature_2m_min',
+  'precipitation_sum',
+  'precipitation_probability_mean',
+  'windspeed_10m_max',
+  'winddirection_10m_dominant',
+  'weathercode',
+  'cloudcover_mean'
+] as const;
+
+export const OPEN_METEO_MAX_LOCATIONS_PER_REQUEST = 50;
+
+function buildOpenMeteoDailyUrl(
+  latitudes: number[],
+  longitudes: number[],
+  startISO: string,
+  endISO: string,
+  endpoint: 'forecast' | 'archive'
+): string {
+  const params = new URLSearchParams({
+    latitude: latitudes.map(n => n.toString()).join(','),
+    longitude: longitudes.map(n => n.toString()).join(','),
+    daily: OPEN_METEO_DAILY_FIELDS.join(','),
+    timezone: 'UTC',
+    start_date: startISO,
+    end_date: endISO
+  });
+  const base = endpoint === 'archive'
+    ? 'https://historical-forecast-api.open-meteo.com/v1/forecast'
+    : 'https://api.open-meteo.com/v1/forecast';
+  return `${base}?${params.toString()}`;
+}
+
+function readNullableNumberArray(daily: Record<string, unknown>, field: string): Array<number | null> {
+  const value = daily[field];
+  if (!Array.isArray(value)) return [];
+  return value.map(item => (typeof item === 'number' && Number.isFinite(item) ? item : null));
+}
+
+/**
+ * Maps one Open-Meteo location payload (`{ daily: { time: [...], ... } }`) to WeatherData rows.
+ * Shared by the single-location and multi-location request paths so they cannot drift.
+ */
+function mapOpenMeteoDailyRows(
+  payload: unknown,
+  coords: [number, number],
+  endpoint: 'forecast' | 'archive',
+  now: Date = new Date()
+): WeatherData[] {
+  const [lat, lon] = coords;
+  const dailyRaw = payload && typeof payload === 'object' ? (payload as { daily?: unknown }).daily : undefined;
+  if (!dailyRaw || typeof dailyRaw !== 'object') return [];
+  const daily = dailyRaw as Record<string, unknown>;
+  const dates: string[] = Array.isArray(daily.time)
+    ? daily.time.filter((d): d is string => typeof d === 'string')
+    : [];
+  const tmax = readNullableNumberArray(daily, 'temperature_2m_max');
+  const tmin = readNullableNumberArray(daily, 'temperature_2m_min');
+  const prec = readNullableNumberArray(daily, 'precipitation_sum');
+  const precProb = readNullableNumberArray(daily, 'precipitation_probability_mean');
+  const wind = readNullableNumberArray(daily, 'windspeed_10m_max');
+  const windDir = readNullableNumberArray(daily, 'winddirection_10m_dominant');
+  const weatherCode = readNullableNumberArray(daily, 'weathercode');
+  const cloud = readNullableNumberArray(daily, 'cloudcover_mean');
+
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const nowMs = now.getTime();
+  const fetchedAt = now.toISOString();
+  return dates.map((d, idx) => {
+    const code = weatherCode[idx] ?? null;
+    const { icon, description } = openMeteoIconAndDesc(code);
+    const dateObj = parseISO(d);
+    const expSecs = expirationForDate(dateObj, now);
+    const max = tmax[idx] ?? null;
+    const min = tmin[idx] ?? null;
+    const w: WeatherData = {
+      id: `${lat.toFixed(4)}_${lon.toFixed(4)}_${d}`,
+      date: d,
+      coordinates: [lat, lon],
+      temperature: {
+        min,
+        max,
+        average: max != null && min != null ? Number(((max + min) / 2).toFixed(1)) : (max ?? min ?? null)
+      },
+      precipitation: {
+        total: prec[idx] ?? null,
+        probability: precProb[idx] ?? null
+      },
+      wind: {
+        speed: wind[idx] ?? null,
+        direction: windDir[idx] ?? null
+      },
+      conditions: {
+        description,
+        icon,
+        code,
+        cloudCover: cloud[idx] ?? null,
+        humidity: null
+      },
+      isHistorical: endpoint === 'archive' || isBefore(dateObj, todayStart),
+      isForecast: endpoint === 'forecast' && !isBefore(dateObj, todayStart),
+      dataSource: 'open-meteo',
+      fetchedAt,
+      expiresAt: expSecs === Infinity ? undefined : new Date(nowMs + expSecs * 1000).toISOString()
+    };
+    return w;
+  });
+}
+
+/**
+ * Splits an Open-Meteo multi-location response into per-location payloads.
+ * Open-Meteo returns a JSON array for several locations and a single object for one.
+ * Returns null when the shape does not match the requested location count.
+ */
+function splitOpenMeteoLocationPayloads(payload: unknown, expectedCount: number): unknown[] | null {
+  const list = Array.isArray(payload) ? payload : [payload];
+  if (list.length !== expectedCount) return null;
+  return list;
 }
 
 /**
@@ -474,84 +609,15 @@ async function fetchOpenMeteoDaily(
     effectiveEndISO = toISODate(endDate);
   }
   log('fetchOpenMeteoDaily:start', { endpoint, lat, lon, startISO: effectiveStartISO, endISO: effectiveEndISO });
-  const params = new URLSearchParams({
-    latitude: lat.toString(),
-    longitude: lon.toString(),
-    daily: [
-      'temperature_2m_max',
-      'temperature_2m_min',
-      'precipitation_sum',
-      'precipitation_probability_mean',
-      'windspeed_10m_max',
-      'winddirection_10m_dominant',
-      'weathercode',
-      'cloudcover_mean'
-    ].join(','),
-    timezone: 'UTC',
-    start_date: effectiveStartISO,
-    end_date: effectiveEndISO
-  });
-  const base = endpoint === 'archive'
-    ? 'https://historical-forecast-api.open-meteo.com/v1/forecast'
-    : 'https://api.open-meteo.com/v1/forecast';
-  const url = `${base}?${params.toString()}`;
+  const url = buildOpenMeteoDailyUrl([lat], [lon], effectiveStartISO, effectiveEndISO, endpoint);
   try {
     const res = await rateLimitedFetch(url);
     if (!res.ok) {
       log('fetchOpenMeteoDaily:non-ok', { status: res.status, statusText: res.statusText, endpoint, lat, lon, startISO, endISO });
       return [];
     }
-    const json = await res.json();
-
-    const dates: string[] = json.daily?.time || [];
-    const tmax: Array<number | null> = json.daily?.temperature_2m_max || [];
-    const tmin: Array<number | null> = json.daily?.temperature_2m_min || [];
-    const prec: Array<number | null> = json.daily?.precipitation_sum || [];
-    const precProb: Array<number | null> = json.daily?.precipitation_probability_mean || [];
-    const wind: Array<number | null> = json.daily?.windspeed_10m_max || [];
-    const windDir: Array<number | null> = json.daily?.winddirection_10m_dominant || [];
-    const weatherCode: Array<number | null> = json.daily?.weathercode || [];
-    const cloud: Array<number | null> = json.daily?.cloudcover_mean || [];
-
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const result = dates.map((d, idx) => {
-      const code = weatherCode[idx] ?? null;
-      const { icon, description } = openMeteoIconAndDesc(code);
-      const dateObj = parseISO(d);
-      const expSecs = expirationForDate(dateObj, now);
-      const w: WeatherData = {
-        id: `${lat.toFixed(4)}_${lon.toFixed(4)}_${d}`,
-        date: d,
-        coordinates: [lat, lon],
-        temperature: {
-          min: tmin[idx] ?? null,
-          max: tmax[idx] ?? null,
-          average: tmax[idx] != null && tmin[idx] != null ? Number((((tmax[idx] as number) + (tmin[idx] as number)) / 2).toFixed(1)) : (tmax[idx] ?? tmin[idx] ?? null)
-        },
-        precipitation: {
-          total: prec[idx] ?? null,
-          probability: precProb[idx] ?? null
-        },
-        wind: {
-          speed: wind[idx] ?? null,
-          direction: windDir[idx] ?? null
-        },
-        conditions: {
-          description,
-          icon,
-          code,
-          cloudCover: cloud[idx] ?? null,
-          humidity: null
-        },
-        isHistorical: endpoint === 'archive' || isBefore(dateObj, todayStart),
-        isForecast: endpoint === 'forecast' && !isBefore(dateObj, todayStart),
-        dataSource: 'open-meteo',
-        fetchedAt: new Date().toISOString(),
-        expiresAt: expSecs === Infinity ? undefined : new Date(Date.now() + expSecs * 1000).toISOString()
-      };
-      return w;
-    });
+    const json: unknown = await res.json();
+    const result = mapOpenMeteoDailyRows(json, coords, endpoint);
     log('fetchOpenMeteoDaily:success', { endpoint, count: result.length, lat, lon, startISO, endISO });
     return result;
   } catch {
@@ -749,6 +815,97 @@ async function computeHistoricalAverage(
   return result;
 }
 
+export type WeatherBatchResult = {
+  date: string;
+  /** Weather keyed by `toWeatherPointKey` ("lat,lon" at 4 dp). */
+  results: Record<string, WeatherData>;
+  /** Points still being fetched when the response was produced; retry later. */
+  pending: string[];
+  /** Points for which no weather could be obtained. */
+  unavailable: string[];
+};
+
+export type WeatherBatchOptions = {
+  date?: Date;
+};
+
+type BatchPoint = { key: string; coords: [number, number] };
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function isWithinForecastWindow(dayISO: string, now: Date): boolean {
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const firstISO = toISODate(addDays(todayStart, -4));
+  const lastISO = toISODate(addDays(todayStart, 16));
+  return dayISO >= firstISO && dayISO <= lastISO;
+}
+
+function buildSingleDaySummary(key: string, dayISO: string, row: WeatherData): WeatherSummary {
+  return {
+    locationId: key,
+    startDate: dayISO,
+    endDate: dayISO,
+    dailyWeather: [row],
+    summary: summarize([row])
+  };
+}
+
+async function readFreshSingleDay(coords: [number, number], dayISO: string, now: Date): Promise<WeatherData | null> {
+  const cached = await readCache(buildCacheKey(coords, dayISO, dayISO));
+  if (!cached || getCacheSkipReasons(cached, now).length > 0) return null;
+  return cached.summary.dailyWeather.find(d => d.date === dayISO) ?? null;
+}
+
+/**
+ * Fetches one day of forecast weather for up to OPEN_METEO_MAX_LOCATIONS_PER_REQUEST points in a
+ * single upstream request and writes each location's single-day cache entry.
+ */
+async function fetchForecastDayChunk(points: BatchPoint[], dayISO: string): Promise<Map<string, WeatherData>> {
+  const found = new Map<string, WeatherData>();
+  if (points.length === 0) return found;
+  const url = buildOpenMeteoDailyUrl(
+    points.map(p => p.coords[0]),
+    points.map(p => p.coords[1]),
+    dayISO,
+    dayISO,
+    'forecast'
+  );
+  try {
+    const res = await rateLimitedFetch(url);
+    if (!res.ok) {
+      log('batch:non-ok', { status: res.status, count: points.length, dayISO });
+      return found;
+    }
+    const payloads = splitOpenMeteoLocationPayloads(await res.json(), points.length);
+    if (!payloads) {
+      log('batch:shape-mismatch', { count: points.length, dayISO });
+      return found;
+    }
+    const now = new Date();
+    for (let i = 0; i < points.length; i++) {
+      const point = points[i];
+      const row = mapOpenMeteoDailyRows(payloads[i], point.coords, 'forecast', now).find(d => d.date === dayISO);
+      if (!row) continue;
+      found.set(point.key, row);
+      try {
+        await writeCache(buildCacheKey(point.coords, dayISO, dayISO), buildSingleDaySummary(point.key, dayISO, row));
+      } catch (error) {
+        log('batch:cache-write-failed', { key: point.key, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    log('batch:success', { requested: points.length, found: found.size, dayISO });
+  } catch (error) {
+    log('batch:error', { count: points.length, dayISO, error: error instanceof Error ? error.message : String(error) });
+  }
+  return found;
+}
+
 class WeatherService {
   async getWeatherForLocation(
     location: Location,
@@ -763,20 +920,9 @@ class WeatherService {
 
     const cached = await readCache(key);
     const now = new Date();
-    const todayISO = toISODate(now);
     if (cached) {
-      const reasons: string[] = [];
-      const hasMetadata = cached.fetchedAt !== LEGACY_FETCHED_AT;
-      if (!hasMetadata) reasons.push('legacy-entry');
+      const reasons = getCacheSkipReasons(cached, now);
       const hasData = cached.summary.dailyWeather.length > 0;
-      if (!hasData) reasons.push('empty');
-      const todayEntry = cached.summary.dailyWeather.find(d => d.date === todayISO);
-      const isTodayValid = todayEntry ? (!todayEntry.expiresAt || isAfter(parseISO(todayEntry.expiresAt), now)) : true;
-      if (!isTodayValid) reasons.push('expired-today');
-      const missingDates = findMissingDates(cached.summary);
-      if (missingDates.length > 0) reasons.push('missing-dates');
-      const forecastRefreshNeeded = needsForecastRefresh(cached.summary);
-      if (forecastRefreshNeeded) reasons.push('needs-forecast');
 
       if (preferCache && hasData) {
         log('cache:prefer-hit', { key, count: cached.summary.dailyWeather.length });
@@ -786,7 +932,7 @@ class WeatherService {
         };
       }
 
-      if (hasData && isTodayValid && missingDates.length === 0 && !forecastRefreshNeeded && hasMetadata) {
+      if (reasons.length === 0) {
         log('cache:hit', { key, count: cached.summary.dailyWeather.length });
         return {
           ...cached.summary,
@@ -866,6 +1012,76 @@ class WeatherService {
     throw new Error(`No weather data available for ${dayISO}`);
   }
 
+  /**
+   * Returns one day's weather (default: today) for many points with as few upstream requests as
+   * possible. Shares cache files with getWeatherForDate (`lat_lon_day_day`).
+   */
+  async getTodayWeatherBatch(
+    points: Array<[number, number]>,
+    options: WeatherBatchOptions = {}
+  ): Promise<WeatherBatchResult> {
+    const date = options.date ?? new Date();
+    if (!isValid(date)) {
+      throw new Error('Invalid weather date');
+    }
+    const dayISO = toISODate(date);
+    const unique = new Map<string, [number, number]>();
+    for (const point of points) {
+      validateCoordinates(point);
+      const key = toWeatherPointKey(point);
+      if (!unique.has(key)) {
+        unique.set(key, [roundWeatherCoordinate(point[0]), roundWeatherCoordinate(point[1])]);
+      }
+    }
+    const ordered: BatchPoint[] = Array.from(unique, ([key, coords]) => ({ key, coords }));
+    const now = new Date();
+    const results: Record<string, WeatherData> = {};
+    const unavailable: string[] = [];
+
+    const cachedRows = await Promise.all(ordered.map(point => readFreshSingleDay(point.coords, dayISO, now)));
+    const misses: BatchPoint[] = [];
+    ordered.forEach((point, idx) => {
+      const row = cachedRows[idx];
+      if (row) {
+        results[point.key] = row;
+      } else {
+        misses.push(point);
+      }
+    });
+    log('batch:start', { dayISO, points: ordered.length, hits: ordered.length - misses.length, misses: misses.length });
+
+    if (misses.length > 0) {
+      if (isWithinForecastWindow(dayISO, now)) {
+        const chunks = chunkArray(misses, OPEN_METEO_MAX_LOCATIONS_PER_REQUEST);
+        const chunkResults = await Promise.all(chunks.map(chunk => fetchForecastDayChunk(chunk, dayISO)));
+        const merged = new Map<string, WeatherData>();
+        chunkResults.forEach(map => map.forEach((row, key) => merged.set(key, row)));
+        for (const point of misses) {
+          const row = merged.get(point.key);
+          if (row) {
+            results[point.key] = row;
+          } else {
+            unavailable.push(point.key);
+          }
+        }
+      } else {
+        const settled = await Promise.allSettled(
+          misses.map(point => this.getWeatherForDate(point.coords, parseISO(dayISO)))
+        );
+        settled.forEach((outcome, idx) => {
+          const key = misses[idx].key;
+          if (outcome.status === 'fulfilled') {
+            results[key] = outcome.value;
+          } else {
+            unavailable.push(key);
+          }
+        });
+      }
+    }
+
+    return { date: dayISO, results, pending: [], unavailable };
+  }
+
   async getWeatherForecast(coords: [number, number], days: number): Promise<WeatherData[]> {
     validateCoordinates(coords);
     if (!Number.isFinite(days)) {
@@ -885,7 +1101,11 @@ export const weatherServiceTestUtils = {
   needsForecastRefresh,
   isFreshEmptyCacheEntry,
   normalizeCachedWeatherSummary,
-  resetRateLimitStateForTests
+  resetRateLimitStateForTests,
+  mapOpenMeteoDailyRows,
+  splitOpenMeteoLocationPayloads,
+  buildOpenMeteoDailyUrl,
+  isWithinForecastWindow
 };
 
 export const weatherService = new WeatherService();

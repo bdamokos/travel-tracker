@@ -1,0 +1,113 @@
+export type TodayWeatherBlock = {
+  icon: string;
+  temp?: number | null;
+  description?: string;
+};
+
+type TodayWeatherBatchResponse = {
+  data?: {
+    results?: Record<string, { conditions?: { icon?: string; description?: string }; temperature?: { average?: number | null } }>;
+    pending?: string[];
+  };
+};
+
+export type TodayWeatherStore = {
+  get: (pointKey: string) => TodayWeatherBlock | undefined;
+  /** Registers a listener for one point; returns an unsubscribe function. */
+  subscribe: (pointKey: string, listener: () => void) => () => void;
+  /** Requests weather for the given point keys (`toWeatherPointKey`) via /api/weather/batch. */
+  load: (pointKeys: string[]) => Promise<void>;
+  dispose: () => void;
+};
+
+export type TodayWeatherStoreOptions = {
+  date: string;
+  fetchImpl?: typeof fetch;
+  maxPointsPerRequest?: number;
+  pendingRetryMs?: number;
+};
+
+export const TODAY_WEATHER_BATCH_MAX_POINTS = 200;
+export const TODAY_WEATHER_PENDING_RETRY_MS = 5000;
+
+/**
+ * Client-side store for today's marker weather: one batch request per 200 unique points, popups
+ * subscribe per point, and points the server reports as `pending` are retried once.
+ */
+export function createTodayWeatherStore({
+  date,
+  fetchImpl,
+  maxPointsPerRequest = TODAY_WEATHER_BATCH_MAX_POINTS,
+  pendingRetryMs = TODAY_WEATHER_PENDING_RETRY_MS
+}: TodayWeatherStoreOptions): TodayWeatherStore {
+  const weatherByPoint = new Map<string, TodayWeatherBlock>();
+  const listeners = new Map<string, Set<() => void>>();
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const publish = (pointKey: string, block: TodayWeatherBlock): void => {
+    weatherByPoint.set(pointKey, block);
+    listeners.get(pointKey)?.forEach(listener => listener());
+  };
+
+  const request = async (pointKeys: string[], isRetry: boolean): Promise<void> => {
+    const doFetch = fetchImpl ?? fetch;
+    const pending: string[] = [];
+    for (let i = 0; i < pointKeys.length; i += maxPointsPerRequest) {
+      if (disposed) return;
+      const chunk = pointKeys.slice(i, i + maxPointsPerRequest);
+      try {
+        const params = new URLSearchParams({ date, points: chunk.join(';') });
+        const response = await doFetch(`/api/weather/batch?${params.toString()}`);
+        if (!response.ok || disposed) continue;
+        const json = (await response.json()) as TodayWeatherBatchResponse;
+        if (disposed) return;
+        Object.entries(json.data?.results ?? {}).forEach(([pointKey, weather]) => {
+          publish(pointKey, {
+            icon: weather.conditions?.icon || '⛅',
+            temp: weather.temperature?.average ?? null,
+            description: weather.conditions?.description
+          });
+        });
+        if (Array.isArray(json.data?.pending)) {
+          pending.push(...json.data.pending);
+        }
+      } catch (error) {
+        console.debug('Failed to fetch weather data:', error);
+      }
+    }
+    if (!isRetry && pending.length > 0 && !disposed) {
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void request(pending, true);
+      }, pendingRetryMs);
+    }
+  };
+
+  return {
+    get: pointKey => weatherByPoint.get(pointKey),
+    subscribe: (pointKey, listener) => {
+      let set = listeners.get(pointKey);
+      if (!set) {
+        set = new Set();
+        listeners.set(pointKey, set);
+      }
+      set.add(listener);
+      return () => {
+        listeners.get(pointKey)?.delete(listener);
+      };
+    },
+    load: pointKeys => {
+      const unique = Array.from(new Set(pointKeys));
+      return unique.length > 0 ? request(unique, false) : Promise.resolve();
+    },
+    dispose: () => {
+      disposed = true;
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      listeners.clear();
+    }
+  };
+}
