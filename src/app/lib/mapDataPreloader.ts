@@ -135,18 +135,39 @@ export async function precalculateMapDynamicData(targets?: LocationEnrichmentTar
 
   const wikipediaKeys = new Set<string>();
   const weatherKeys = new Set<string>();
-  const todayWeatherKeys = new Set<string>();
   const todayISO = new Date().toISOString().slice(0, 10);
   const todayDate = new Date(`${todayISO}T00:00:00.000Z`);
 
   console.log('[MapPrecalc] Pre-calculating dynamic map data for %d location stays', resolvedTargets.length);
 
-  for (const target of resolvedTargets) {
-    const normalized = isNormalizedLocation(target.location)
+  const normalizedTargets = resolvedTargets
+    .map(target => (isNormalizedLocation(target.location)
       ? target.location
-      : normalizeLocationForEnrichment(target.location);
-    if (!normalized) continue;
+      : normalizeLocationForEnrichment(target.location)))
+    .filter((location): location is NormalizedLocation => location !== null);
 
+  // Warm today's popup weather first, for every unique coordinate in one batched call. All weather
+  // warm-up runs at background priority so user requests overtake it in the upstream queue.
+  const todayPoints = new Map<string, [number, number]>();
+  for (const location of normalizedTargets) {
+    const key = buildTodayWeatherKey(location.coordinates, todayISO);
+    if (!todayPoints.has(key)) todayPoints.set(key, location.coordinates);
+  }
+  if (todayPoints.size > 0) {
+    try {
+      const batch = await weatherService.getTodayWeatherBatch(Array.from(todayPoints.values()), {
+        date: todayDate,
+        priority: 'background'
+      });
+      if (batch.unavailable.length > 0) {
+        console.warn('[MapPrecalc] Today weather unavailable for %d of %d coordinates', batch.unavailable.length, todayPoints.size);
+      }
+    } catch (error) {
+      console.warn('[MapPrecalc] Failed to pre-calculate today weather:', error);
+    }
+  }
+
+  for (const normalized of normalizedTargets) {
     const tasks: Array<Promise<unknown>> = [];
 
     const wikiKey = generateWikipediaFilename(normalized.name, normalized.coordinates);
@@ -158,13 +179,7 @@ export async function precalculateMapDynamicData(targets?: LocationEnrichmentTar
     const weatherKey = buildWeatherKey(normalized);
     if (!weatherKeys.has(weatherKey)) {
       weatherKeys.add(weatherKey);
-      tasks.push(weatherService.getWeatherForLocation(normalized, { preferCache: true }));
-    }
-
-    const todayWeatherKey = buildTodayWeatherKey(normalized.coordinates, todayISO);
-    if (!todayWeatherKeys.has(todayWeatherKey)) {
-      todayWeatherKeys.add(todayWeatherKey);
-      tasks.push(weatherService.getWeatherForDate(normalized.coordinates, todayDate));
+      tasks.push(weatherService.getWeatherForLocation(normalized, { preferCache: true, priority: 'background' }));
     }
 
     if (!tasks.length) continue;

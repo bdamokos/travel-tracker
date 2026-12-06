@@ -349,3 +349,33 @@ describe('single-flight coalescing', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('priority with single-flight', () => {
+  it('promotes background batch work that an interactive caller joins', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const answer = fetchMock.getMockImplementation();
+    let release: () => void = () => {};
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    fetchMock.mockImplementationOnce(async (input: RequestInfo | URL) => {
+      await gate;
+      return answer!(input);
+    });
+    const pause = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 20));
+
+    const first = weatherService.getTodayWeatherBatch([[51, 1]], { priority: 'background' });
+    await pause();
+    const second = weatherService.getTodayWeatherBatch([[52, 2]], { priority: 'background' });
+    await pause();
+    const third = weatherService.getTodayWeatherBatch([[53, 3]], { priority: 'background' });
+    await pause();
+    const interactive = weatherService.getWeatherForDate([53, 3], new Date());
+    await pause();
+    release();
+    await Promise.all([first, second, third, interactive]);
+
+    const requested = fetchMock.mock.calls.map(call => urlCoordinates(String(call[0])).latitudes[0]);
+    expect(requested).toEqual(['51', '53', '52']);
+  });
+});

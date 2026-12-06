@@ -31,7 +31,6 @@ const RATE_LIMIT_MAX_RETRIES = 4;
 const HISTORICAL_AVERAGE_FORECAST_REFRESH_MS = 6 * 60 * 60 * 1000;
 let lastRequestTime = 0;
 let rateLimitBackoffUntil = 0;
-let rateLimitQueue: Promise<void> = Promise.resolve();
 
 const OPEN_METEO_ARCHIVE_MIN_DATE = new Date(Date.UTC(2016, 0, 1));
 export const MAX_LOCATION_WEATHER_SPAN_DAYS = 370;
@@ -96,14 +95,6 @@ async function sleep(ms: number): Promise<void> {
   await new Promise<void>(resolve => {
     setTimeout(resolve, ms);
   });
-}
-
-function createRateLimitGate(): { promise: Promise<void>; release: () => void } {
-  let release = () => {};
-  const promise = new Promise<void>(resolve => {
-    release = resolve;
-  });
-  return { promise, release };
 }
 
 function parseRetryAfterMs(raw: string | null, nowMs: number): number | null {
@@ -203,77 +194,142 @@ function openMeteoIconAndDesc(code: number | null): { icon: string; description:
   return { icon: '❓', description: 'Unknown' };
 }
 
-async function rateLimitedFetch(url: string): Promise<Response> {
-  const previous = rateLimitQueue;
-  const gate = createRateLimitGate();
-  rateLimitQueue = gate.promise;
+export type WeatherFetchPriority = 'interactive' | 'background';
 
-  await previous;
+/**
+ * Mutable priority shared by every upstream request of one logical fetch, so an interactive caller
+ * that joins in-flight background work (single-flight) can promote its queued requests.
+ */
+export type WeatherPriorityRef = { priority: WeatherFetchPriority };
+
+type QueuedUpstreamRequest = {
+  url: string;
+  priorityRef: WeatherPriorityRef;
+  resolve: (response: Response) => void;
+  reject: (error: unknown) => void;
+};
+
+function toPriorityRef(priority?: WeatherFetchPriority | WeatherPriorityRef): WeatherPriorityRef {
+  if (priority && typeof priority === 'object') return priority;
+  return { priority: priority ?? 'interactive' };
+}
+
+let upstreamQueue: QueuedUpstreamRequest[] = [];
+let upstreamPumpRunning = false;
+
+/**
+ * Queues an Open-Meteo request. One pump serves requests with 1 req/s spacing and shared 429
+ * backoff; interactive requests always go before background ones (FIFO within each class).
+ */
+function rateLimitedFetch(url: string, priority?: WeatherFetchPriority | WeatherPriorityRef): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    upstreamQueue.push({ url, priorityRef: toPriorityRef(priority), resolve, reject });
+    void runUpstreamPump();
+  });
+}
+
+function takeNextUpstreamRequest(): QueuedUpstreamRequest | undefined {
+  if (upstreamQueue.length === 0) return undefined;
+  const interactiveIdx = upstreamQueue.findIndex(item => item.priorityRef.priority === 'interactive');
+  const idx = interactiveIdx === -1 ? 0 : interactiveIdx;
+  const [next] = upstreamQueue.splice(idx, 1);
+  return next;
+}
+
+async function runUpstreamPump(): Promise<void> {
+  if (upstreamPumpRunning) return;
+  upstreamPumpRunning = true;
+  const queueAtStart = upstreamQueue;
   try {
-    for (let attempt = 0; attempt <= RATE_LIMIT_MAX_RETRIES; attempt++) {
-      const now = Date.now();
-      const waitForSpacing = Math.max(0, RATE_LIMIT_MS - (now - lastRequestTime));
-      const waitForBackoff = Math.max(0, rateLimitBackoffUntil - now);
-      const waitMs = Math.max(waitForSpacing, waitForBackoff);
-      if (waitMs > 0) {
-        await sleep(waitMs);
+    for (;;) {
+      if (upstreamQueue !== queueAtStart) return; // reset by tests
+      const next = takeNextUpstreamRequest();
+      if (!next) return;
+      try {
+        next.resolve(await performRateLimitedFetch(next.url));
+      } catch (error) {
+        next.reject(error);
       }
+    }
+  } finally {
+    if (upstreamQueue === queueAtStart) upstreamPumpRunning = false;
+  }
+}
 
-      lastRequestTime = Date.now();
-      log('HTTP GET', url);
-      const response = await fetch(url, { headers: { 'Accept': 'application/json' } });
-      const responseTime = Date.now();
-      const headerHint = getRateLimitHeaderDelayMs(response.headers, response.status, responseTime);
-
-      if (response.status !== 429) {
-        if (headerHint && headerHint.waitMs > 0) {
-          rateLimitBackoffUntil = Math.max(rateLimitBackoffUntil, responseTime + headerHint.waitMs);
-          log('rateLimitedFetch:header-backoff', {
-            status: response.status,
-            waitMs: headerHint.waitMs,
-            source: headerHint.source
-          });
-        }
-        return response;
-      }
-
-      const fallbackMs = calculateFallbackBackoffMs(attempt);
-      const waitOn429Ms = Math.max(RATE_LIMIT_MS, headerHint?.waitMs ?? 0, fallbackMs);
-      rateLimitBackoffUntil = Math.max(rateLimitBackoffUntil, responseTime + waitOn429Ms);
-      log('rateLimitedFetch:429-backoff', {
-        status: response.status,
-        attempt: attempt + 1,
-        maxAttempts: RATE_LIMIT_MAX_RETRIES + 1,
-        waitMs: waitOn429Ms,
-        source: headerHint?.source ?? 'fallback',
-        retryAfter: response.headers.get('retry-after') ?? undefined,
-        rateLimitReset: response.headers.get('ratelimit-reset') ?? response.headers.get('x-ratelimit-reset') ?? undefined
-      });
-
-      if (attempt >= RATE_LIMIT_MAX_RETRIES) {
-        return response;
-      }
-
-      await sleep(waitOn429Ms);
+async function performRateLimitedFetch(url: string): Promise<Response> {
+  for (let attempt = 0; attempt <= RATE_LIMIT_MAX_RETRIES; attempt++) {
+    const now = Date.now();
+    const waitForSpacing = Math.max(0, RATE_LIMIT_MS - (now - lastRequestTime));
+    const waitForBackoff = Math.max(0, rateLimitBackoffUntil - now);
+    const waitMs = Math.max(waitForSpacing, waitForBackoff);
+    if (waitMs > 0) {
+      await sleep(waitMs);
     }
 
-    throw new Error('Unexpected rateLimitedFetch loop completion');
-  } finally {
-    gate.release();
+    lastRequestTime = Date.now();
+    log('HTTP GET', url);
+    const response = await fetch(url, { headers: { 'Accept': 'application/json' } });
+    const responseTime = Date.now();
+    const headerHint = getRateLimitHeaderDelayMs(response.headers, response.status, responseTime);
+
+    if (response.status !== 429) {
+      if (headerHint && headerHint.waitMs > 0) {
+        rateLimitBackoffUntil = Math.max(rateLimitBackoffUntil, responseTime + headerHint.waitMs);
+        log('rateLimitedFetch:header-backoff', {
+          status: response.status,
+          waitMs: headerHint.waitMs,
+          source: headerHint.source
+        });
+      }
+      return response;
+    }
+
+    const fallbackMs = calculateFallbackBackoffMs(attempt);
+    const waitOn429Ms = Math.max(RATE_LIMIT_MS, headerHint?.waitMs ?? 0, fallbackMs);
+    rateLimitBackoffUntil = Math.max(rateLimitBackoffUntil, responseTime + waitOn429Ms);
+    log('rateLimitedFetch:429-backoff', {
+      status: response.status,
+      attempt: attempt + 1,
+      maxAttempts: RATE_LIMIT_MAX_RETRIES + 1,
+      waitMs: waitOn429Ms,
+      source: headerHint?.source ?? 'fallback',
+      retryAfter: response.headers.get('retry-after') ?? undefined,
+      rateLimitReset: response.headers.get('ratelimit-reset') ?? response.headers.get('x-ratelimit-reset') ?? undefined
+    });
+
+    if (attempt >= RATE_LIMIT_MAX_RETRIES) {
+      return response;
+    }
+
+    await sleep(waitOn429Ms);
   }
+
+  throw new Error('Unexpected rateLimitedFetch loop completion');
 }
 
 type InFlightFetch = {
   promise: Promise<WeatherData[]>;
   /** True when the promise already includes historical-average fallbacks (full getWeatherForLocation work). */
   includesFallbacks: boolean;
+  priorityRef: WeatherPriorityRef;
 };
+
+/** An interactive caller joining background work promotes that work's queued upstream requests. */
+function joinInFlight(entry: InFlightFetch, priority: WeatherFetchPriority): Promise<WeatherData[]> {
+  if (priority === 'interactive') entry.priorityRef.priority = 'interactive';
+  return entry.promise.catch((): WeatherData[] => []);
+}
 
 /** Single-flight registry: cache key → in-flight upstream work, so identical concurrent misses share one fetch. */
 const inFlightFetches = new Map<string, InFlightFetch>();
 
-function trackInFlight(key: string, promise: Promise<WeatherData[]>, includesFallbacks: boolean): Promise<WeatherData[]> {
-  const entry: InFlightFetch = { promise, includesFallbacks };
+function trackInFlight(
+  key: string,
+  promise: Promise<WeatherData[]>,
+  includesFallbacks: boolean,
+  priorityRef: WeatherPriorityRef
+): Promise<WeatherData[]> {
+  const entry: InFlightFetch = { promise, includesFallbacks, priorityRef };
   inFlightFetches.set(key, entry);
   promise
     .finally(() => {
@@ -286,7 +342,8 @@ function trackInFlight(key: string, promise: Promise<WeatherData[]>, includesFal
 function resetRateLimitStateForTests(): void {
   lastRequestTime = 0;
   rateLimitBackoffUntil = 0;
-  rateLimitQueue = Promise.resolve();
+  upstreamQueue = [];
+  upstreamPumpRunning = false;
   inFlightFetches.clear();
 }
 
@@ -614,7 +671,8 @@ async function fetchOpenMeteoDaily(
   coords: [number, number],
   startISO: string,
   endISO: string,
-  endpoint: 'forecast' | 'archive'
+  endpoint: 'forecast' | 'archive',
+  priority?: WeatherPriorityRef
 ): Promise<WeatherData[]> {
   const [lat, lon] = coords;
   let effectiveStartISO = startISO;
@@ -633,7 +691,7 @@ async function fetchOpenMeteoDaily(
   log('fetchOpenMeteoDaily:start', { endpoint, lat, lon, startISO: effectiveStartISO, endISO: effectiveEndISO });
   const url = buildOpenMeteoDailyUrl([lat], [lon], effectiveStartISO, effectiveEndISO, endpoint);
   try {
-    const res = await rateLimitedFetch(url);
+    const res = await rateLimitedFetch(url, priority);
     if (!res.ok) {
       log('fetchOpenMeteoDaily:non-ok', { status: res.status, statusText: res.statusText, endpoint, lat, lon, startISO, endISO });
       return [];
@@ -648,7 +706,12 @@ async function fetchOpenMeteoDaily(
   }
 }
 
-async function fetchOpenMeteoRangeSmart(coords: [number, number], startISO: string, endISO: string): Promise<WeatherData[]> {
+async function fetchOpenMeteoRangeSmart(
+  coords: [number, number],
+  startISO: string,
+  endISO: string,
+  priority?: WeatherPriorityRef
+): Promise<WeatherData[]> {
   log('rangeSmart:start', { coords, startISO, endISO });
   const start = parseISO(startISO);
   const end = parseISO(endISO);
@@ -666,7 +729,7 @@ async function fetchOpenMeteoRangeSmart(coords: [number, number], startISO: stri
     const aStart = start;
     const aEnd = isAfter(end, archiveEnd) ? archiveEnd : end;
     log('rangeSmart:archive-segment', { start: toISODate(aStart), end: toISODate(aEnd) });
-    const list = await fetchOpenMeteoDaily(coords, toISODate(aStart), toISODate(aEnd), 'archive');
+    const list = await fetchOpenMeteoDaily(coords, toISODate(aStart), toISODate(aEnd), 'archive', priority);
     parts.push(...list);
   }
 
@@ -677,7 +740,7 @@ async function fetchOpenMeteoRangeSmart(coords: [number, number], startISO: stri
     const fEnd = isAfter(end, forecastMaxEnd) ? forecastMaxEnd : end;
     if (!isAfter(fStart, fEnd)) {
       log('rangeSmart:forecast-segment', { start: toISODate(fStart), end: toISODate(fEnd) });
-      const list = await fetchOpenMeteoDaily(coords, toISODate(fStart), toISODate(fEnd), 'forecast');
+      const list = await fetchOpenMeteoDaily(coords, toISODate(fStart), toISODate(fEnd), 'forecast', priority);
       parts.push(...list);
     }
   }
@@ -725,7 +788,8 @@ async function computeHistoricalAverage(
   coords: [number, number],
   startISO: string,
   endISO: string,
-  yearsBack = 10
+  yearsBack = 10,
+  priority?: WeatherPriorityRef
 ): Promise<WeatherData[]> {
   log('histAvg:start', { coords, startISO, endISO, yearsBack });
   const start = parseISO(startISO);
@@ -763,7 +827,7 @@ async function computeHistoricalAverage(
       log('histAvg:skip-year-before-archive-range', { year, start: toISODate(yStart), end: toISODate(yEnd) });
       continue;
     }
-    const list = await fetchOpenMeteoDaily(coords, toISODate(yStart), toISODate(yEnd), 'archive');
+    const list = await fetchOpenMeteoDaily(coords, toISODate(yStart), toISODate(yEnd), 'archive', priority);
     if (list.length === 0) continue;
     usedYears++;
     log('histAvg:year-usable', { year, count: list.length });
@@ -849,6 +913,8 @@ export type WeatherBatchResult = {
 
 export type WeatherBatchOptions = {
   date?: Date;
+  /** Upstream queue class; defaults to interactive. The startup preloader uses background. */
+  priority?: WeatherFetchPriority;
   /**
    * Answer after this many milliseconds with whatever is ready; unfinished points are reported as
    * `pending` while their upstream work continues in the background and fills the cache.
@@ -893,7 +959,11 @@ async function readFreshSingleDay(coords: [number, number], dayISO: string, now:
  * Fetches one day of forecast weather for up to OPEN_METEO_MAX_LOCATIONS_PER_REQUEST points in a
  * single upstream request and writes each location's single-day cache entry.
  */
-async function fetchForecastDayChunk(points: BatchPoint[], dayISO: string): Promise<Map<string, WeatherData>> {
+async function fetchForecastDayChunk(
+  points: BatchPoint[],
+  dayISO: string,
+  priority: WeatherPriorityRef
+): Promise<Map<string, WeatherData>> {
   const found = new Map<string, WeatherData>();
   if (points.length === 0) return found;
   const url = buildOpenMeteoDailyUrl(
@@ -904,7 +974,7 @@ async function fetchForecastDayChunk(points: BatchPoint[], dayISO: string): Prom
     'forecast'
   );
   try {
-    const res = await rateLimitedFetch(url);
+    const res = await rateLimitedFetch(url, priority);
     if (!res.ok) {
       log('batch:non-ok', { status: res.status, count: points.length, dayISO });
       return found;
@@ -936,7 +1006,7 @@ async function fetchForecastDayChunk(points: BatchPoint[], dayISO: string): Prom
 class WeatherService {
   async getWeatherForLocation(
     location: Location,
-    options?: { preferCache?: boolean }
+    options?: { preferCache?: boolean; priority?: WeatherFetchPriority }
   ): Promise<WeatherSummary> {
     validateCoordinates(location.coordinates);
     const start = location.date ? new Date(location.date) : new Date();
@@ -944,6 +1014,7 @@ class WeatherService {
     const { startISO, endISO } = validateDateRange(start, end);
     const key = buildCacheKey(location.coordinates, startISO, endISO);
     const preferCache = options?.preferCache === true;
+    const priority: WeatherFetchPriority = options?.priority ?? 'interactive';
 
     const cached = await readCache(key);
     const now = new Date();
@@ -973,14 +1044,20 @@ class WeatherService {
     const existing = inFlightFetches.get(key);
     if (existing) {
       log('singleflight:join', { key });
-      const joined = await existing.promise.catch((): WeatherData[] => []);
+      const joined = await joinInFlight(existing, priority);
       // A failed batch fetch did not try historical averages; do our own full fetch in that case.
       if (joined.length > 0 || existing.includesFallbacks) {
         fetched = joined;
       }
     }
     if (fetched === null) {
-      fetched = await trackInFlight(key, this.fetchRangeWithFallbacks(location, startISO, endISO, key), true);
+      const priorityRef: WeatherPriorityRef = { priority };
+      fetched = await trackInFlight(
+        key,
+        this.fetchRangeWithFallbacks(location, startISO, endISO, key, priorityRef),
+        true,
+        priorityRef
+      );
     }
 
     return {
@@ -996,20 +1073,21 @@ class WeatherService {
     location: Location,
     startISO: string,
     endISO: string,
-    key: string
+    key: string,
+    priority: WeatherPriorityRef
   ): Promise<WeatherData[]> {
-    let fetched = await fetchOpenMeteoRangeSmart(location.coordinates, startISO, endISO);
+    let fetched = await fetchOpenMeteoRangeSmart(location.coordinates, startISO, endISO, priority);
     if (fetched.length === 0) {
       // fallback to historical averages for far-future planning
       log('fallback:histAvg', { locationId: location.id, startISO, endISO });
-      fetched = await computeHistoricalAverage(location.coordinates, startISO, endISO, 10);
+      fetched = await computeHistoricalAverage(location.coordinates, startISO, endISO, 10, priority);
     }
 
     if (fetched.length > 0) {
       const missingDates = findMissingDatesForRange(fetched, startISO, endISO);
       if (missingDates.length > 0) {
         log('fill:histAvg-missing', { key, count: missingDates.length });
-        const hist = await computeHistoricalAverage(location.coordinates, startISO, endISO, 10);
+        const hist = await computeHistoricalAverage(location.coordinates, startISO, endISO, 10, priority);
         if (hist.length > 0) {
           const missingSet = new Set(missingDates);
           const map = new Map(fetched.map(d => [d.date, d] as const));
@@ -1041,7 +1119,11 @@ class WeatherService {
     return fetched;
   }
 
-  async getWeatherForDate(coords: [number, number], date: Date): Promise<WeatherData> {
+  async getWeatherForDate(
+    coords: [number, number],
+    date: Date,
+    options?: { priority?: WeatherFetchPriority }
+  ): Promise<WeatherData> {
     validateCoordinates(coords);
     if (!isValid(date)) {
       throw new Error('Invalid weather date');
@@ -1059,7 +1141,7 @@ class WeatherService {
 
     // Reuse the same cache and refresh policy as range requests so prewarmed
     // data is available to the single-day endpoint.
-    const summary = await this.getWeatherForLocation(location);
+    const summary = await this.getWeatherForLocation(location, { priority: options?.priority });
     const cached = summary.dailyWeather.find(item => item.date === dayISO) ?? summary.dailyWeather[0];
     if (cached) {
       return cached;
@@ -1093,7 +1175,8 @@ class WeatherService {
     const results: Record<string, WeatherData> = {};
     const unavailable = new Set<string>();
 
-    const work = this.fillTodayWeatherBatch(ordered, dayISO, results, unavailable);
+    const priority: WeatherFetchPriority = options.priority ?? 'interactive';
+    const work = this.fillTodayWeatherBatch(ordered, dayISO, results, unavailable, priority);
     if (options.deadlineMs != null) {
       const outcome = await withDeadline(work, options.deadlineMs);
       if (outcome.status === 'timeout') {
@@ -1116,7 +1199,8 @@ class WeatherService {
     ordered: BatchPoint[],
     dayISO: string,
     results: Record<string, WeatherData>,
-    unavailable: Set<string>
+    unavailable: Set<string>,
+    priority: WeatherFetchPriority
   ): Promise<void> {
     const now = new Date();
     const cachedRows = await Promise.all(ordered.map(point => readFreshSingleDay(point.coords, dayISO, now)));
@@ -1148,7 +1232,7 @@ class WeatherService {
       for (const point of misses) {
         const existing = inFlightFetches.get(buildCacheKey(point.coords, dayISO, dayISO));
         if (existing) {
-          waits.push(existing.promise.catch((): WeatherData[] => []).then(rows => settlePoint(point, rows)));
+          waits.push(joinInFlight(existing, priority).then(rows => settlePoint(point, rows)));
         } else {
           toFetch.push(point);
         }
@@ -1157,7 +1241,8 @@ class WeatherService {
         log('singleflight:batch-join', { dayISO, joined: waits.length });
       }
       for (const chunk of chunkArray(toFetch, OPEN_METEO_MAX_LOCATIONS_PER_REQUEST)) {
-        const chunkPromise = fetchForecastDayChunk(chunk, dayISO);
+        const priorityRef: WeatherPriorityRef = { priority };
+        const chunkPromise = fetchForecastDayChunk(chunk, dayISO, priorityRef);
         for (const point of chunk) {
           const pointPromise = trackInFlight(
             buildCacheKey(point.coords, dayISO, dayISO),
@@ -1165,7 +1250,8 @@ class WeatherService {
               const row = found.get(point.key);
               return row ? [row] : [];
             }),
-            false
+            false,
+            priorityRef
           );
           waits.push(pointPromise.then(rows => settlePoint(point, rows)));
         }
@@ -1176,7 +1262,7 @@ class WeatherService {
 
     await Promise.all(misses.map(async point => {
       try {
-        results[point.key] = await this.getWeatherForDate(point.coords, parseISO(dayISO));
+        results[point.key] = await this.getWeatherForDate(point.coords, parseISO(dayISO), { priority });
       } catch {
         unavailable.add(point.key);
       }
