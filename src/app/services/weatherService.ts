@@ -281,11 +281,30 @@ async function runUpstreamPump(): Promise<void> {
   }
 }
 
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+/**
+ * Fetches and buffers the whole response body under one timeout, so a peer that sends headers and
+ * then stalls the body cannot pin the queue, single-flight entries or budgets beyond the timeout.
+ */
 async function fetchWithTimeout(url: string): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), UPSTREAM_REQUEST_TIMEOUT_MS);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`Open-Meteo request timed out after ${UPSTREAM_REQUEST_TIMEOUT_MS} ms`));
+    }, UPSTREAM_REQUEST_TIMEOUT_MS);
+  });
+  timedOut.catch(() => {});
   try {
-    return await fetch(url, { headers: { 'Accept': 'application/json' }, signal: controller.signal });
+    const buffered = (async (): Promise<Response> => {
+      const response = await fetch(url, { headers: { 'Accept': 'application/json' }, signal: controller.signal });
+      const body = NULL_BODY_STATUSES.has(response.status) ? null : await response.arrayBuffer();
+      return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+    })();
+    buffered.catch(() => {});
+    return await Promise.race([buffered, timedOut]);
   } catch (error) {
     if (controller.signal.aborted) {
       log('rateLimitedFetch:timeout', { url, timeoutMs: UPSTREAM_REQUEST_TIMEOUT_MS });

@@ -92,3 +92,32 @@ function weatherModuleTimeout(): number {
   const value = (require('@/app/services/weatherService') as { UPSTREAM_REQUEST_TIMEOUT_MS?: number }).UPSTREAM_REQUEST_TIMEOUT_MS;
   return value ?? 15_000;
 }
+
+describe('upstream body timeout', () => {
+  it('keeps the timeout active while the response body is read', async () => {
+    global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      if (String(input).endsWith('hung-body')) {
+        // Headers arrive at once; the body never finishes unless the request is aborted.
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"partial":'));
+            init?.signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
+          }
+        });
+        return Promise.resolve(new Response(body, { status: 200 }));
+      }
+      return Promise.resolve(jsonResponse(200));
+    }) as unknown as typeof fetch;
+
+    const hung = rateLimitedFetch('https://upstream.test/hung-body', 'interactive')
+      .then(response => response.json())
+      .then(() => 'parsed', (error: Error) => `error: ${error.message}`);
+    let settled: string | null = null;
+    void hung.then(value => {
+      settled = value;
+    });
+
+    await jest.advanceTimersByTimeAsync(weatherModuleTimeout() + 2_000);
+    expect(settled).toMatch(/^error: .*timed out/);
+  });
+});
