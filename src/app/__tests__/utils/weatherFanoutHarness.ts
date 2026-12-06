@@ -17,7 +17,7 @@ import { jest } from '@jest/globals';
 import { NextRequest } from 'next/server';
 import { createOpenMeteoSimulator, OpenMeteoSimulator, OpenMeteoSimulatorOptions, OpenMeteoSimulatorStats } from './openMeteoSimulator';
 import type { SyntheticMarker, SyntheticTrip } from './weatherFanoutWorkload';
-import { TODAY_WEATHER_BATCH_MAX_POINTS, TODAY_WEATHER_PENDING_RETRY_MS } from '@/app/lib/todayWeatherClient';
+import { createTodayWeatherStore } from '@/app/lib/todayWeatherClient';
 import { toWeatherPointKey } from '@/app/lib/weatherPointKey';
 
 export const CLOUDFLARE_ORIGIN_TIMEOUT_MS = 100_000;
@@ -92,60 +92,29 @@ export const weatherBatchRoute: RouteBinding = {
   match: pathname => (pathname === '/api/weather/batch' ? {} : null)
 };
 
-type BatchRouteJson = {
-  data?: {
-    results?: Record<string, { conditions?: { icon?: string; description?: string }; temperature?: { average?: number | null } }>;
-    pending?: string[];
-    unavailable?: string[];
-  };
-};
-
 /**
- * Batched EmbeddableMap behaviour (mirrors `createTodayWeatherStore` in `todayWeatherClient`):
- * one `/api/weather/batch` GET per ≤200 unique 4 dp point keys (chunks sequential), points listed
- * as `pending` retried once after `TODAY_WEATHER_PENDING_RETRY_MS`; `unavailable`, failed or
- * still-pending points end without weather. The store's own retry is fire-and-forget, so the
- * strategy mirrors its request loop instead of calling it, to know when the page has settled.
+ * Shipped EmbeddableMap behaviour: the real `createTodayWeatherStore` (one `/api/weather/batch`
+ * GET per ≤200 unique 4 dp point keys, `pending` points retried once), with one subscription per
+ * marker. The page has settled when the store reports idle; markers without weather then are reported empty.
  */
 export const batchTodayStrategy: WeatherClientStrategy = {
   name: 'batch-today',
   routes: [weatherBatchRoute, weatherParamsRoute],
   load: async ctx => {
+    const store = createTodayWeatherStore({ date: ctx.todayISO, fetchImpl: ((url: string) => ctx.fetch(url)) as typeof fetch });
     const keysByMarker = ctx.markers.map(marker => toWeatherPointKey(marker.coordinates));
-    const resolved = new Map<string, MarkerWeather>();
-
-    const request = async (pointKeys: string[]): Promise<string[]> => {
-      const pending: string[] = [];
-      for (let i = 0; i < pointKeys.length; i += TODAY_WEATHER_BATCH_MAX_POINTS) {
-        const chunk = pointKeys.slice(i, i + TODAY_WEATHER_BATCH_MAX_POINTS);
-        try {
-          const params = new URLSearchParams({ date: ctx.todayISO, points: chunk.join(';') });
-          const response = await ctx.fetch(`/api/weather/batch?${params.toString()}`);
-          if (!response.ok) continue;
-          const json = (await response.json()) as BatchRouteJson;
-          Object.entries(json.data?.results ?? {}).forEach(([key, weather]) => {
-            const block = { icon: weather.conditions?.icon || '⛅', temp: weather.temperature?.average ?? null, description: weather.conditions?.description };
-            resolved.set(key, block);
-            keysByMarker.forEach((markerKey, index) => {
-              if (markerKey === key) ctx.report(index, block);
-            });
-          });
-          if (Array.isArray(json.data?.pending)) pending.push(...json.data.pending);
-        } catch {
-          // Mirrors the client: a failed chunk leaves its markers without weather.
-        }
-      }
-      return pending;
-    };
-
-    const pending = await request(Array.from(new Set(keysByMarker)));
-    if (pending.length > 0) {
-      await new Promise<void>(resolve => setTimeout(resolve, TODAY_WEATHER_PENDING_RETRY_MS));
-      await request(pending);
-    }
     keysByMarker.forEach((key, index) => {
-      if (!resolved.has(key)) ctx.report(index, null);
+      store.subscribe(key, () => {
+        const block = store.get(key);
+        if (block) ctx.report(index, { icon: block.icon, temp: block.temp ?? null, description: block.description });
+      });
     });
+    await store.load(keysByMarker);
+    await store.whenIdle();
+    keysByMarker.forEach((key, index) => {
+      if (!store.get(key)) ctx.report(index, null);
+    });
+    store.dispose();
   }
 };
 

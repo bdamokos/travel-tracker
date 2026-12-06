@@ -82,6 +82,25 @@ describe('createTodayWeatherStore', () => {
     expect(store.get(C)).toBeUndefined();
   });
 
+  it('whenIdle resolves only after the pending retry has finished', async () => {
+    jest.useFakeTimers();
+    const fetchImpl = jest.fn()
+      .mockResolvedValueOnce(jsonResponse({ data: { results: { [A]: weather(1) }, pending: [B] } }))
+      .mockResolvedValueOnce(jsonResponse({ data: { results: { [B]: weather(2) }, pending: [] } }));
+    const store = createTodayWeatherStore({ date: '2026-12-06', fetchImpl: fetchImpl as unknown as typeof fetch, pendingRetryMs: 5000 });
+    let idle = false;
+    void store.load([A, B]);
+    void store.whenIdle().then(() => {
+      idle = true;
+    });
+    await jest.advanceTimersByTimeAsync(4_999);
+    expect(idle).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(idle).toBe(true);
+    expect(store.get(B)?.temp).toBe(2);
+    await expect(store.whenIdle()).resolves.toBeUndefined();
+  });
+
   it('cancels the retry and stops notifying after dispose', async () => {
     jest.useFakeTimers();
     const fetchImpl = jest.fn().mockResolvedValue(jsonResponse({ data: { results: {}, pending: [A] } }));

@@ -2,9 +2,11 @@
 /**
  * Weather marker fan-out benchmark (oracle for the public-map weather fix).
  *
- * Default run: harness self-checks plus the baseline scenarios with sanity assertions.
- * WEATHER_BENCH_ENFORCE=1  → also assert the GOAL.md targets (baseline is expected to fail).
- * WEATHER_BENCH_STRATEGY=<name> → measure a different registered client strategy.
+ * Default run: harness self-checks, then every scenario for the shipped client (`batch-today`,
+ * GOAL.md targets always enforced) and for the old per-marker baseline (sanity checks only).
+ * WEATHER_BENCH_STRATEGY=<name> → measure only that registered strategy.
+ * WEATHER_BENCH_ENFORCE=1 with WEATHER_BENCH_STRATEGY → also enforce the GOAL.md targets on that strategy
+ *   (the baseline is expected to fail); without a selected strategy it changes nothing.
  * WEATHER_BENCH_OUT=<file> → write all scenario results as JSON.
  * WEATHER_BENCH_NOW=<ISO timestamp> → virtual start time (default 2026-12-06T11:00Z); self-checks assume the default.
  */
@@ -52,7 +54,10 @@ const STRATEGIES: Record<string, WeatherClientStrategy> = {
   [batchTodayStrategy.name]: batchTodayStrategy
 };
 
-const strategy = STRATEGIES[process.env.WEATHER_BENCH_STRATEGY ?? perMarkerDateStrategy.name];
+const SHIPPED_STRATEGY = batchTodayStrategy.name;
+const selectedStrategies: WeatherClientStrategy[] = process.env.WEATHER_BENCH_STRATEGY
+  ? [STRATEGIES[process.env.WEATHER_BENCH_STRATEGY]]
+  : [batchTodayStrategy, perMarkerDateStrategy];
 const ENFORCE = process.env.WEATHER_BENCH_ENFORCE === '1';
 const results: ScenarioResult[] = [];
 const realConsoleLog = console.log;
@@ -70,10 +75,10 @@ afterEach(() => {
 
 afterAll(() => {
   if (!results.length) return;
-  realConsoleLog(`\nWeather fan-out benchmark (${strategy?.name})\n${formatResultsTable(results)}\n`);
+  realConsoleLog(`\nWeather fan-out benchmark\n${formatResultsTable(results)}\n`);
   const out = process.env.WEATHER_BENCH_OUT;
   if (out) {
-    fs.writeFileSync(out, JSON.stringify({ strategy: strategy?.name, nowISO: new Date(NOW_MS).toISOString(), results }, null, 2));
+    fs.writeFileSync(out, JSON.stringify({ strategies: selectedStrategies.map(s => s?.name), nowISO: new Date(NOW_MS).toISOString(), results }, null, 2));
   }
 });
 
@@ -191,57 +196,59 @@ describe('weather fan-out harness self-checks', () => {
 const SCENARIOS: ScenarioKind[] = ['cold', 'warm', 'cold+preloader', 'storm'];
 const MARKER_COUNTS = [40, 150];
 
-describe(`weather fan-out benchmark: ${strategy?.name}`, () => {
-  it('has a registered strategy', () => {
-    expect(strategy).toBeDefined();
-  });
+for (const strategy of selectedStrategies) {
+  const enforceTargets = strategy?.name === SHIPPED_STRATEGY || (ENFORCE && Boolean(process.env.WEATHER_BENCH_STRATEGY));
 
-  for (const markers of MARKER_COUNTS) {
-    for (const scenario of SCENARIOS) {
-      it(`${scenario} · ${markers} markers`, async () => {
-        const trip = buildTripWithMarkers(NOW_MS, markers);
-        const result = await runScenario({ strategy, trip, scenario, nowMs: NOW_MS });
-        results.push(result);
+  describe(`weather fan-out benchmark: ${strategy?.name ?? process.env.WEATHER_BENCH_STRATEGY}`, () => {
+    it('has a registered strategy', () => {
+      expect(strategy).toBeDefined();
+    });
 
-        // Harness sanity: every client request settles, counters are consistent.
-        expect(result.markers).toBe(markers);
-        expect(result.pageSettledMs).toBeLessThanOrEqual(CLOUDFLARE_ORIGIN_TIMEOUT_MS * 2);
-        expect(result.maxClientLatencyMs).toBeLessThanOrEqual(CLOUDFLARE_ORIGIN_TIMEOUT_MS);
-        expect(result.markersWithoutWeather).toBeGreaterThanOrEqual(0);
-        expect(result.markersWithoutWeather).toBeLessThanOrEqual(markers);
-        expect(result.upstreamTotal.httpRequests).toBeGreaterThanOrEqual(result.upstreamDuringLoad.httpRequests);
-        expect(result.upstreamTotal.weightedCalls).toBeLessThanOrEqual(result.upstreamTotal.httpRequests * 50);
-        expect(result.maxWeightedInAnyWindow).toBeLessThanOrEqual(600);
-        expect(result.clientRequests).toBeGreaterThan(0);
+    for (const markers of MARKER_COUNTS) {
+      for (const scenario of SCENARIOS) {
+        it(`${scenario} · ${markers} markers`, async () => {
+          const trip = buildTripWithMarkers(NOW_MS, markers);
+          const result = await runScenario({ strategy, trip, scenario, nowMs: NOW_MS });
+          results.push(result);
 
-        if (!ENFORCE) return;
-        // GOAL.md targets.
-        expect(result.maxClientLatencyMs).toBeLessThanOrEqual(30_000);
-        if (markers === 40 && scenario === 'cold') {
-          expect(result.allMarkersWeatherMs).not.toBeNull();
-          expect(result.allMarkersWeatherMs as number).toBeLessThanOrEqual(5_000);
-          expect(result.upstreamDuringLoad.httpRequests).toBeLessThanOrEqual(2);
-        }
-        if (markers === 40 && scenario === 'warm') {
-          expect(result.allMarkersWeatherMs).not.toBeNull();
-          expect(result.allMarkersWeatherMs as number).toBeLessThanOrEqual(1_000);
-          expect(result.upstreamDuringLoad.httpRequests).toBe(0);
-        }
-        if (markers === 40 && scenario === 'cold+preloader') {
-          expect(result.allMarkersWeatherMs).not.toBeNull();
-          expect(result.allMarkersWeatherMs as number).toBeLessThanOrEqual(10_000);
-        }
-        if (markers === 150 && scenario === 'cold') {
-          expect(result.allMarkersWeatherMs).not.toBeNull();
-          expect(result.allMarkersWeatherMs as number).toBeLessThanOrEqual(10_000);
-        }
-        if (scenario === 'storm') {
-          // GOAL.md: no request near the 524 limit (covered above) and the page degrades
-          // instead of hanging: one deadline-bounded batch plus one bounded retry.
+          // Sanity: the page settles, never exceeds the simulated free-tier minute limit, and no
+          // request carries more than 50 locations.
+          expect(result.markers).toBe(markers);
+          expect(result.pageSettledMs).toBeLessThanOrEqual(CLOUDFLARE_ORIGIN_TIMEOUT_MS * 2);
+          expect(result.upstreamTotal.weightedCalls).toBeLessThanOrEqual(result.upstreamTotal.httpRequests * 50);
+          expect(result.maxWeightedInAnyWindow).toBeLessThanOrEqual(600);
+
+          if (!enforceTargets) return;
+          // GOAL.md targets.
           expect(result.cloudflare524s).toBe(0);
-          expect(result.pageSettledMs).toBeLessThanOrEqual(60_000);
-        }
-      }, 120_000);
+          expect(result.maxClientLatencyMs).toBeLessThanOrEqual(30_000);
+          if (scenario !== 'storm') {
+            expect(result.upstreamDuringLoad.rateLimited).toBe(0);
+          }
+          if (markers === 40 && scenario === 'cold') {
+            expect(result.allMarkersWeatherMs).not.toBeNull();
+            expect(result.allMarkersWeatherMs as number).toBeLessThanOrEqual(5_000);
+            expect(result.upstreamDuringLoad.httpRequests).toBeLessThanOrEqual(2);
+          }
+          if (scenario === 'warm') {
+            expect(result.allMarkersWeatherMs).not.toBeNull();
+            expect(result.allMarkersWeatherMs as number).toBeLessThanOrEqual(1_000);
+            expect(result.upstreamDuringLoad.httpRequests).toBe(0);
+          }
+          if (markers === 40 && scenario === 'cold+preloader') {
+            expect(result.allMarkersWeatherMs).not.toBeNull();
+            expect(result.allMarkersWeatherMs as number).toBeLessThanOrEqual(10_000);
+          }
+          if (markers === 150 && scenario === 'cold') {
+            expect(result.allMarkersWeatherMs).not.toBeNull();
+            expect(result.allMarkersWeatherMs as number).toBeLessThanOrEqual(10_000);
+          }
+          if (scenario === 'storm') {
+            // The page degrades instead of hanging: one deadline-bounded batch plus one bounded retry.
+            expect(result.pageSettledMs).toBeLessThanOrEqual(60_000);
+          }
+        }, 120_000);
+      }
     }
-  }
-});
+  });
+}

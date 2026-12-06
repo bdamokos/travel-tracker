@@ -19,6 +19,8 @@ export type TodayWeatherStore = {
   subscribe: (pointKey: string, listener: () => void) => () => void;
   /** Requests weather for the given point keys (`toWeatherPointKey`) via /api/weather/batch. */
   load: (pointKeys: string[]) => Promise<void>;
+  /** Resolves once no batch request or scheduled pending retry remains (or the store is disposed). */
+  whenIdle: () => Promise<void>;
   dispose: () => void;
 };
 
@@ -46,6 +48,16 @@ export function createTodayWeatherStore({
   const listeners = new Map<string, Set<() => void>>();
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
+  let activeRequests = 0;
+  let idleWaiters: Array<() => void> = [];
+
+  const isIdle = (): boolean => disposed || (activeRequests === 0 && retryTimer === null);
+  const notifyIfIdle = (): void => {
+    if (!isIdle()) return;
+    const waiters = idleWaiters;
+    idleWaiters = [];
+    waiters.forEach(resolve => resolve());
+  };
 
   const publish = (pointKey: string, block: TodayWeatherBlock): void => {
     weatherByPoint.set(pointKey, block);
@@ -53,6 +65,16 @@ export function createTodayWeatherStore({
   };
 
   const request = async (pointKeys: string[], isRetry: boolean): Promise<void> => {
+    activeRequests++;
+    try {
+      await requestChunks(pointKeys, isRetry);
+    } finally {
+      activeRequests--;
+      notifyIfIdle();
+    }
+  };
+
+  const requestChunks = async (pointKeys: string[], isRetry: boolean): Promise<void> => {
     const doFetch = fetchImpl ?? fetch;
     const pending: string[] = [];
     for (let i = 0; i < pointKeys.length; i += maxPointsPerRequest) {
@@ -99,6 +121,9 @@ export function createTodayWeatherStore({
         listeners.get(pointKey)?.delete(listener);
       };
     },
+    whenIdle: () => (isIdle() ? Promise.resolve() : new Promise<void>(resolve => {
+      idleWaiters.push(resolve);
+    })),
     load: pointKeys => {
       // Invalid keys (e.g. NaN or out-of-range stored coordinates) would make the route reject
       // the whole 200-point chunk with 400.
@@ -112,6 +137,7 @@ export function createTodayWeatherStore({
         retryTimer = null;
       }
       listeners.clear();
+      notifyIfIdle();
     }
   };
 }
