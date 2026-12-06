@@ -204,3 +204,38 @@ describe('quota exhaustion reaches callers', () => {
     expect((outcome as typeof first)!.dailyWeather.map(d => d.date)).toEqual(first!.dailyWeather.map(d => d.date));
   });
 });
+
+describe('configurable per-process budgets', () => {
+  it('defaults keep two processes together under the free tier (600/min, 5,000/h, 10,000/day)', () => {
+    expect(2 * weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_MINUTE).toBeLessThan(600);
+    expect(2 * weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_HOUR).toBeLessThan(5_000);
+    expect(2 * weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_DAY).toBeLessThan(10_000);
+  });
+
+  it('accepts positive integers from the environment and falls back otherwise', () => {
+    const { parseUpstreamBudgetEnv } = weatherModule;
+    expect(parseUpstreamBudgetEnv('120', 250)).toBe(120);
+    expect(parseUpstreamBudgetEnv(undefined, 250)).toBe(250);
+    for (const bad of ['', '0', '-5', '1.5', 'abc', '1e3', '99999999999999999999']) {
+      expect(parseUpstreamBudgetEnv(bad, 250)).toBe(250);
+    }
+  });
+
+  it('reads WEATHER_UPSTREAM_MAX_WEIGHT_PER_* at module load', () => {
+    const saved = { ...process.env };
+    process.env.WEATHER_UPSTREAM_MAX_WEIGHT_PER_MINUTE = '100';
+    process.env.WEATHER_UPSTREAM_MAX_WEIGHT_PER_HOUR = 'nope';
+    process.env.WEATHER_UPSTREAM_MAX_WEIGHT_PER_DAY = '3000';
+    try {
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const fresh: WeatherModule = require('@/app/services/weatherService');
+        expect(fresh.UPSTREAM_WEIGHTED_CALLS_PER_MINUTE).toBe(100);
+        expect(fresh.UPSTREAM_WEIGHTED_CALLS_PER_HOUR).toBe(2_000);
+        expect(fresh.UPSTREAM_WEIGHTED_CALLS_PER_DAY).toBe(3_000);
+      });
+    } finally {
+      process.env = saved;
+    }
+  });
+});

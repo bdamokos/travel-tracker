@@ -227,9 +227,20 @@ export const UPSTREAM_REQUEST_TIMEOUT_MS = 15_000;
  * headroom; the minute cap delays requests, the hour/day caps fail them fast (callers degrade to
  * pending/unavailable) instead of queueing work for hours.
  */
-export const UPSTREAM_WEIGHTED_CALLS_PER_MINUTE = 500;
-export const UPSTREAM_WEIGHTED_CALLS_PER_HOUR = 4_000;
-export const UPSTREAM_WEIGHTED_CALLS_PER_DAY = 8_000;
+/**
+ * Reads a positive-integer budget from the environment, falling back to `fallback` for missing,
+ * non-integer or non-positive values.
+ */
+export function parseUpstreamBudgetEnv(value: string | undefined, fallback: number): number {
+  if (value == null || !/^\s*\d+\s*$/.test(value)) return fallback;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+// Defaults keep two processes (admin + embed share one public IP) together under the free tier.
+export const UPSTREAM_WEIGHTED_CALLS_PER_MINUTE = parseUpstreamBudgetEnv(process.env.WEATHER_UPSTREAM_MAX_WEIGHT_PER_MINUTE, 250);
+export const UPSTREAM_WEIGHTED_CALLS_PER_HOUR = parseUpstreamBudgetEnv(process.env.WEATHER_UPSTREAM_MAX_WEIGHT_PER_HOUR, 2_000);
+export const UPSTREAM_WEIGHTED_CALLS_PER_DAY = parseUpstreamBudgetEnv(process.env.WEATHER_UPSTREAM_MAX_WEIGHT_PER_DAY, 4_000);
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
@@ -494,7 +505,7 @@ function trackInFlight(
  * 200-marker maps per minute fit inside the weighted per-minute budget with room for popups and
  * the preloader; excess cold points stay `pending` instead of queueing behind the quota.
  */
-export const MAX_INTERACTIVE_COLD_BATCH_POINTS_PER_MINUTE = 400;
+export const MAX_INTERACTIVE_COLD_BATCH_POINTS_PER_MINUTE = Math.max(1, Math.floor(UPSTREAM_WEIGHTED_CALLS_PER_MINUTE * 0.8));
 let interactiveColdPointLedger: Array<{ at: number; points: number }> = [];
 
 function interactiveColdPointBudget(now: number): number {
