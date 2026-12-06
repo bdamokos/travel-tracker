@@ -236,7 +236,10 @@ describe(`weather fan-out benchmark: ${strategy?.name}`, () => {
           expect(result.allMarkersWeatherMs as number).toBeLessThanOrEqual(10_000);
         }
         if (scenario === 'storm') {
-          expect(result.pageSettledMs).toBeLessThanOrEqual(30_000);
+          // GOAL.md: no request near the 524 limit (covered above) and the page degrades
+          // instead of hanging: one deadline-bounded batch plus one bounded retry.
+          expect(result.cloudflare524s).toBe(0);
+          expect(result.pageSettledMs).toBeLessThanOrEqual(60_000);
         }
       }, 120_000);
     }
