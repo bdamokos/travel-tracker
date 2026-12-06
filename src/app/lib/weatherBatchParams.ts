@@ -28,3 +28,17 @@ export function parseWeatherBatchPoints(raw: string | null): ParsedWeatherBatchP
   }
   return { points };
 }
+
+/** Batch weather is for "today" popups: UTC today ±1 day covers every client time zone. */
+export const WEATHER_BATCH_DATE_WINDOW_DAYS = 1;
+
+function utcDayISO(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export function isAllowedWeatherBatchDate(dateISO: string, now: Date = new Date()): boolean {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const first = utcDayISO(now.getTime() - WEATHER_BATCH_DATE_WINDOW_DAYS * dayMs);
+  const last = utcDayISO(now.getTime() + WEATHER_BATCH_DATE_WINDOW_DAYS * dayMs);
+  return dateISO >= first && dateISO <= last;
+}

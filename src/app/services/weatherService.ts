@@ -339,7 +339,17 @@ function trackInFlight(
   return promise;
 }
 
+/**
+ * Cold (uncached) batch points that interactive requests may have in flight per process: room for
+ * several concurrent 200-marker maps, while capping how much upstream work strangers can queue.
+ */
+export const MAX_INTERACTIVE_COLD_BATCH_POINTS = 600;
+let interactiveColdBatchPoints = 0;
+let coldBatchCounterGeneration = 0;
+
 function resetRateLimitStateForTests(): void {
+  interactiveColdBatchPoints = 0;
+  coldBatchCounterGeneration++;
   lastRequestTime = 0;
   rateLimitBackoffUntil = 0;
   upstreamQueue = [];
@@ -1240,9 +1250,26 @@ class WeatherService {
       if (waits.length > 0) {
         log('singleflight:batch-join', { dayISO, joined: waits.length });
       }
-      for (const chunk of chunkArray(toFetch, OPEN_METEO_MAX_LOCATIONS_PER_REQUEST)) {
+      // Interactive batches share a per-process budget of cold points so a burst of requests with
+      // fresh coordinates cannot monopolise the upstream queue; the excess stays `pending`.
+      let fetchable = toFetch;
+      if (priority === 'interactive') {
+        const budget = Math.max(0, MAX_INTERACTIVE_COLD_BATCH_POINTS - interactiveColdBatchPoints);
+        if (budget < toFetch.length) {
+          log('batch:cold-budget-exceeded', { dayISO, requested: toFetch.length, budget });
+          fetchable = toFetch.slice(0, budget);
+        }
+      }
+      for (const chunk of chunkArray(fetchable, OPEN_METEO_MAX_LOCATIONS_PER_REQUEST)) {
         const priorityRef: WeatherPriorityRef = { priority };
         const chunkPromise = fetchForecastDayChunk(chunk, dayISO, priorityRef);
+        if (priority === 'interactive') {
+          interactiveColdBatchPoints += chunk.length;
+          const counterGeneration = coldBatchCounterGeneration;
+          void chunkPromise.finally(() => {
+            if (counterGeneration === coldBatchCounterGeneration) interactiveColdBatchPoints -= chunk.length;
+          });
+        }
         for (const point of chunk) {
           const pointPromise = trackInFlight(
             buildCacheKey(point.coords, dayISO, dayISO),
@@ -1260,13 +1287,10 @@ class WeatherService {
       return;
     }
 
-    await Promise.all(misses.map(async point => {
-      try {
-        results[point.key] = await this.getWeatherForDate(point.coords, parseISO(dayISO), { priority });
-      } catch {
-        unavailable.add(point.key);
-      }
-    }));
+    // Outside the forecast window a per-point fallback would cost ~10 archive calls per point
+    // (historical average). Batches serve popups for today only, so such points are unavailable.
+    log('batch:outside-forecast-window', { dayISO, misses: misses.length });
+    misses.forEach(point => unavailable.add(point.key));
   }
 
   async getWeatherForecast(coords: [number, number], days: number): Promise<WeatherData[]> {
@@ -1289,6 +1313,7 @@ export const weatherServiceTestUtils = {
   isFreshEmptyCacheEntry,
   normalizeCachedWeatherSummary,
   resetRateLimitStateForTests,
+  upstreamQueueLength: (): number => upstreamQueue.length,
   mapOpenMeteoDailyRows,
   splitOpenMeteoLocationPayloads,
   buildOpenMeteoDailyUrl,

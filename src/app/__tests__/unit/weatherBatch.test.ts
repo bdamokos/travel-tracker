@@ -379,3 +379,42 @@ describe('priority with single-flight', () => {
     expect(requested).toEqual(['51', '53', '52']);
   });
 });
+
+describe('batch upstream work bounds', () => {
+  it('makes no upstream calls for dates outside the forecast window', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const farFuture = new Date();
+    farFuture.setFullYear(farFuture.getFullYear() + 10);
+    const points: Array<[number, number]> = Array.from({ length: 200 }, (_, i) => [i % 90, i - 100]);
+    const result = await weatherService.getTodayWeatherBatch(points, { date: farFuture });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.unavailable).toHaveLength(200);
+    expect(result.results).toEqual({});
+  });
+
+  it('caps concurrent interactive cold points per process and leaves the excess pending', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const answer = fetchMock.getMockImplementation();
+    let release: () => void = () => {};
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      await gate;
+      return answer!(input);
+    });
+    const batchOf = (offset: number): Array<[number, number]> =>
+      Array.from({ length: 200 }, (_, i) => [((offset + i) % 170) - 85, Math.floor((offset + i) / 170)]);
+    const outcomes = await Promise.all([0, 200, 400, 600].map(offset =>
+      weatherService.getTodayWeatherBatch(batchOf(offset), { deadlineMs: 50 })
+    ));
+    const pendingTotal = outcomes.reduce((sum, outcome) => sum + outcome.pending.length, 0);
+    expect(pendingTotal).toBe(800);
+    // One chunk request is at the gated fetch; the rest wait in the upstream queue (50 points each).
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const queuedChunks = weatherServiceTestUtils.upstreamQueueLength();
+    expect((queuedChunks + 1) * 50).toBe(weatherModule.MAX_INTERACTIVE_COLD_BATCH_POINTS);
+    weatherServiceTestUtils.resetRateLimitStateForTests();
+    release();
+  }, 30_000);
+});
