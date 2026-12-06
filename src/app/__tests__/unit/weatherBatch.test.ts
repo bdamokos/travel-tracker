@@ -392,7 +392,7 @@ describe('batch upstream work bounds', () => {
     expect(result.results).toEqual({});
   });
 
-  it('caps concurrent interactive cold points per process and leaves the excess pending', async () => {
+  it('caps interactive cold points per rolling minute and leaves the excess pending', async () => {
     const fetchMock = installOpenMeteoMock();
     const answer = fetchMock.getMockImplementation();
     let release: () => void = () => {};
@@ -406,18 +406,18 @@ describe('batch upstream work bounds', () => {
     const batchOf = (offset: number): Array<[number, number]> =>
       Array.from({ length: 200 }, (_, i) => [((offset + i) % 170) - 85, Math.floor((offset + i) / 170)]);
     const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
-    // Not awaited: 600 points need 12 rate-limited requests; we inspect the queue instead.
+    // Not awaited: the admitted points need several rate-limited requests; we inspect the queue instead.
     [0, 200, 400, 600].forEach(offset => {
       void weatherService.getTodayWeatherBatch(batchOf(offset));
     });
-    for (let i = 0; i < 250 && (fetchMock.mock.calls.length === 0 || weatherServiceTestUtils.upstreamQueueLength() < 11); i++) {
+    for (let i = 0; i < 250 && (fetchMock.mock.calls.length === 0 || weatherServiceTestUtils.upstreamQueueLength() < 7); i++) {
       await pause(20);
     }
     await pause(200);
     // One chunk request is at the gated fetch; the rest wait in the upstream queue (50 points each).
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const queuedChunks = weatherServiceTestUtils.upstreamQueueLength();
-    expect((queuedChunks + 1) * 50).toBe(weatherModule.MAX_INTERACTIVE_COLD_BATCH_POINTS);
+    expect((queuedChunks + 1) * 50).toBe(weatherModule.MAX_INTERACTIVE_COLD_BATCH_POINTS_PER_MINUTE);
 
     const overBudget = await weatherService.getTodayWeatherBatch([[89, 179]], { deadlineMs: 50 });
     expect(overBudget.pending).toEqual(['89.0000,179.0000']);

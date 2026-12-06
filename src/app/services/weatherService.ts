@@ -221,6 +221,88 @@ function toPriorityRef(priority?: WeatherFetchPriority | WeatherPriorityRef): We
 /** A hung upstream call must not stall the queue or pin its single-flight entry. */
 export const UPSTREAM_REQUEST_TIMEOUT_MS = 15_000;
 
+/**
+ * Open-Meteo free tier: 600 calls/min, 5,000/hour, 10,000/day, where a request counts
+ * locations × max(1, days/14) × max(1, variables/10) calls. The process stays below each cap with
+ * headroom; the minute cap delays requests, the hour/day caps fail them fast (callers degrade to
+ * pending/unavailable) instead of queueing work for hours.
+ */
+export const UPSTREAM_WEIGHTED_CALLS_PER_MINUTE = 500;
+export const UPSTREAM_WEIGHTED_CALLS_PER_HOUR = 4_000;
+export const UPSTREAM_WEIGHTED_CALLS_PER_DAY = 8_000;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
+export class UpstreamQuotaExhaustedError extends Error {
+  constructor(window: 'hour' | 'day') {
+    super(`Open-Meteo ${window} quota budget exhausted`);
+    this.name = 'UpstreamQuotaExhaustedError';
+  }
+}
+
+/** Weighted calls sent upstream (oldest first), pruned after a day. */
+let upstreamCallLedger: Array<{ at: number; weight: number }> = [];
+
+function weightedCallsSince(sinceMs: number): number {
+  let total = 0;
+  for (let i = upstreamCallLedger.length - 1; i >= 0 && upstreamCallLedger[i].at > sinceMs; i--) {
+    total += upstreamCallLedger[i].weight;
+  }
+  return total;
+}
+
+function pruneUpstreamCallLedger(now: number): void {
+  let drop = 0;
+  while (drop < upstreamCallLedger.length && upstreamCallLedger[drop].at <= now - DAY_MS) drop++;
+  if (drop > 0) upstreamCallLedger = upstreamCallLedger.slice(drop);
+}
+
+/** Open-Meteo's weighted call count for a request URL (1 for anything it cannot parse). */
+function upstreamRequestWeight(url: string): number {
+  let params: URLSearchParams;
+  try {
+    params = new URL(url).searchParams;
+  } catch {
+    return 1;
+  }
+  const locations = Math.max(1, (params.get('latitude') ?? '').split(',').filter(Boolean).length);
+  const variables = (params.get('daily') ?? '').split(',').filter(Boolean).length
+    + (params.get('hourly') ?? '').split(',').filter(Boolean).length;
+  let days = 1;
+  const start = params.get('start_date');
+  const end = params.get('end_date');
+  if (start && end) {
+    const span = Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`);
+    if (Number.isFinite(span) && span >= 0) days = Math.round(span / DAY_MS) + 1;
+  } else if (params.get('forecast_days')) {
+    const forecastDays = Number(params.get('forecast_days'));
+    if (Number.isFinite(forecastDays) && forecastDays > 0) days = forecastDays;
+  } else {
+    days = 7;
+  }
+  return locations * Math.max(1, days / 14) * Math.max(1, variables / 10);
+}
+
+/**
+ * Checks the hour/day caps (throwing when exhausted) and returns how long to wait until the
+ * per-minute window has room for `weight`.
+ */
+function upstreamQuotaWaitMs(weight: number, now: number): number {
+  pruneUpstreamCallLedger(now);
+  if (weightedCallsSince(now - DAY_MS) + weight > UPSTREAM_WEIGHTED_CALLS_PER_DAY) throw new UpstreamQuotaExhaustedError('day');
+  if (weightedCallsSince(now - HOUR_MS) + weight > UPSTREAM_WEIGHTED_CALLS_PER_HOUR) throw new UpstreamQuotaExhaustedError('hour');
+  const effective = Math.min(weight, UPSTREAM_WEIGHTED_CALLS_PER_MINUTE);
+  let used = weightedCallsSince(now - MINUTE_MS);
+  if (used + effective <= UPSTREAM_WEIGHTED_CALLS_PER_MINUTE) return 0;
+  for (const entry of upstreamCallLedger) {
+    if (entry.at <= now - MINUTE_MS) continue;
+    used -= entry.weight;
+    if (used + effective <= UPSTREAM_WEIGHTED_CALLS_PER_MINUTE) return Math.max(1, entry.at + MINUTE_MS - now + 1);
+  }
+  return MINUTE_MS;
+}
+
 let upstreamQueue: QueuedUpstreamRequest[] = [];
 let upstreamPumpRunning = false;
 
@@ -264,6 +346,22 @@ async function runUpstreamPump(): Promise<void> {
       if (upstreamQueue !== queueAtStart) return; // reset by tests
       const next = takeNextUpstreamRequest();
       if (!next) return;
+      const weight = upstreamRequestWeight(next.url);
+      let quotaWaitMs: number;
+      try {
+        quotaWaitMs = upstreamQuotaWaitMs(weight, Date.now());
+      } catch (error) {
+        log('rateLimitedFetch:quota-exhausted', { url: next.url, weight, error: (error as Error).message });
+        next.reject(error);
+        continue;
+      }
+      if (quotaWaitMs > 0) {
+        log('rateLimitedFetch:minute-quota-wait', { weight, waitMs: quotaWaitMs });
+        upstreamQueue.unshift(next);
+        await sleep(quotaWaitMs);
+        continue;
+      }
+      upstreamCallLedger.push({ at: Date.now(), weight });
       try {
         const response = await performUpstreamAttempt(next.url, next.attempt);
         if (response === 'retry') {
@@ -392,16 +490,22 @@ function trackInFlight(
 }
 
 /**
- * Cold (uncached) batch points that interactive requests may have in flight per process: room for
- * several concurrent 200-marker maps, while capping how much upstream work strangers can queue.
+ * Cold (uncached) batch points interactive requests may send upstream per rolling minute: two
+ * 200-marker maps per minute fit inside the weighted per-minute budget with room for popups and
+ * the preloader; excess cold points stay `pending` instead of queueing behind the quota.
  */
-export const MAX_INTERACTIVE_COLD_BATCH_POINTS = 600;
-let interactiveColdBatchPoints = 0;
-let coldBatchCounterGeneration = 0;
+export const MAX_INTERACTIVE_COLD_BATCH_POINTS_PER_MINUTE = 400;
+let interactiveColdPointLedger: Array<{ at: number; points: number }> = [];
+
+function interactiveColdPointBudget(now: number): number {
+  interactiveColdPointLedger = interactiveColdPointLedger.filter(entry => entry.at > now - MINUTE_MS);
+  const used = interactiveColdPointLedger.reduce((sum, entry) => sum + entry.points, 0);
+  return Math.max(0, MAX_INTERACTIVE_COLD_BATCH_POINTS_PER_MINUTE - used);
+}
 
 function resetRateLimitStateForTests(): void {
-  interactiveColdBatchPoints = 0;
-  coldBatchCounterGeneration++;
+  interactiveColdPointLedger = [];
+  upstreamCallLedger = [];
   lastRequestTime = 0;
   rateLimitBackoffUntil = 0;
   upstreamQueue = [];
@@ -1060,7 +1164,7 @@ async function attemptForecastDayChunk(
     return { found, retryable: false };
   } catch (error) {
     log('batch:error', { count: points.length, dayISO, error: error instanceof Error ? error.message : String(error) });
-    return { found, retryable: true };
+    return { found, retryable: !(error instanceof UpstreamQuotaExhaustedError) };
   }
 }
 
@@ -1331,22 +1435,17 @@ class WeatherService {
       // fresh coordinates cannot monopolise the upstream queue; the excess stays `pending`.
       let fetchable = toFetch;
       if (priority === 'interactive') {
-        const budget = Math.max(0, MAX_INTERACTIVE_COLD_BATCH_POINTS - interactiveColdBatchPoints);
+        const nowMs = Date.now();
+        const budget = interactiveColdPointBudget(nowMs);
         if (budget < toFetch.length) {
           log('batch:cold-budget-exceeded', { dayISO, requested: toFetch.length, budget });
           fetchable = toFetch.slice(0, budget);
         }
+        if (fetchable.length > 0) interactiveColdPointLedger.push({ at: nowMs, points: fetchable.length });
       }
       for (const chunk of chunkArray(fetchable, OPEN_METEO_MAX_LOCATIONS_PER_REQUEST)) {
         const priorityRef: WeatherPriorityRef = { priority };
         const chunkPromise = fetchForecastDayChunk(chunk, dayISO, priorityRef);
-        if (priority === 'interactive') {
-          interactiveColdBatchPoints += chunk.length;
-          const counterGeneration = coldBatchCounterGeneration;
-          void chunkPromise.finally(() => {
-            if (counterGeneration === coldBatchCounterGeneration) interactiveColdBatchPoints -= chunk.length;
-          });
-        }
         for (const point of chunk) {
           const pointPromise = trackInFlight(
             buildCacheKey(point.coords, dayISO, dayISO),
@@ -1391,6 +1490,8 @@ export const weatherServiceTestUtils = {
   normalizeCachedWeatherSummary,
   resetRateLimitStateForTests,
   upstreamQueueLength: (): number => upstreamQueue.length,
+  upstreamRequestWeight,
+  weightedCallsInLast: (windowMs: number): number => weightedCallsSince(Date.now() - windowMs),
   mapOpenMeteoDailyRows,
   splitOpenMeteoLocationPayloads,
   buildOpenMeteoDailyUrl,

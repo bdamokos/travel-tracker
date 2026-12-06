@@ -14,6 +14,7 @@
  *   max(1, days / 14) × max(1, variables / 10) (Open-Meteo's fractional call counting);
  *   a request that would exceed the window is answered 429 with `Retry-After` (seconds
  *   until enough budget frees up) and is not counted as a weighted call;
+ * - hourly (5,000) and daily (10,000) weighted caps over rolling windows, answered the same way;
  * - optional "429 storm": the first `stormCount` requests are answered 429 with
  *   `Retry-After: stormRetryAfterSeconds` regardless of budget;
  * - date bounds: forecast host accepts today-92 … today+16, historical host 2016-01-01 … today+16;
@@ -26,6 +27,8 @@ export type OpenMeteoSimulatorOptions = {
   latencyMs?: number;
   weightedLimitPerWindow?: number;
   windowMs?: number;
+  weightedLimitPerHour?: number;
+  weightedLimitPerDay?: number;
   stormCount?: number;
   stormRetryAfterSeconds?: number;
 };
@@ -49,6 +52,8 @@ export type OpenMeteoSimulatorStats = {
 };
 
 export type OpenMeteoSimulator = {
+  /** Largest weighted total accepted inside any rolling window of `windowMs`. */
+  maxWeightedInWindow: (windowMs: number) => number;
   fetch: typeof fetch;
   install: () => void;
   restore: () => void;
@@ -132,20 +137,38 @@ export function createOpenMeteoSimulator(options: OpenMeteoSimulatorOptions = {}
 
   const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-  function usedInWindow(now: number): number {
-    while (accepted.length && accepted[0].at <= now - windowMs) accepted.shift();
-    return accepted.reduce((sum, entry) => sum + entry.weight, 0);
+  const caps = [
+    { windowMs, limit, reason: 'Minutely API request limit exceeded. Please try again in one minute.' },
+    { windowMs: 60 * 60_000, limit: options.weightedLimitPerHour ?? 5_000, reason: 'Hourly API request limit exceeded. Please try again in the next hour.' },
+    { windowMs: DAY_MS, limit: options.weightedLimitPerDay ?? 10_000, reason: 'Daily API request limit exceeded. Please try again tomorrow.' }
+  ];
+
+  function usedSince(sinceMs: number): number {
+    return accepted.reduce((sum, entry) => (entry.at > sinceMs ? sum + entry.weight : sum), 0);
   }
 
-  function secondsUntilBudget(now: number, weight: number): number {
-    let used = usedInWindow(now);
+  function secondsUntilBudget(now: number, weight: number, cap: { windowMs: number; limit: number }): number {
+    let used = usedSince(now - cap.windowMs);
     for (const entry of accepted) {
+      if (entry.at <= now - cap.windowMs) continue;
       used -= entry.weight;
-      if (used + weight <= limit) {
-        return Math.max(1, Math.ceil((entry.at + windowMs - now) / 1000));
+      if (used + weight <= cap.limit) {
+        return Math.max(1, Math.ceil((entry.at + cap.windowMs - now) / 1000));
       }
     }
-    return Math.ceil(windowMs / 1000);
+    return Math.ceil(cap.windowMs / 1000);
+  }
+
+  function maxWeightedInWindow(window: number): number {
+    let max = 0;
+    let lo = 0;
+    let sum = 0;
+    for (const entry of accepted) {
+      sum += entry.weight;
+      while (accepted[lo].at <= entry.at - window) sum -= accepted[lo++].weight;
+      max = Math.max(max, sum);
+    }
+    return Number(max.toFixed(3));
   }
 
   function handle(url: URL, record: SimulatedRequestRecord): Response {
@@ -185,12 +208,14 @@ export function createOpenMeteoSimulator(options: OpenMeteoSimulatorOptions = {}
     record.locations = lats.length;
     record.weight = weight;
 
-    if (usedInWindow(now) + weight > limit) {
-      return jsonResponse(
-        { error: true, reason: 'Minutely API request limit exceeded. Please try again in one minute.' },
-        429,
-        { 'Retry-After': String(secondsUntilBudget(now, weight)) }
-      );
+    for (const cap of caps) {
+      if (usedSince(now - cap.windowMs) + weight > cap.limit) {
+        return jsonResponse(
+          { error: true, reason: cap.reason },
+          429,
+          { 'Retry-After': String(secondsUntilBudget(now, weight, cap)) }
+        );
+      }
     }
     accepted.push({ at: now, weight });
 
@@ -261,6 +286,7 @@ export function createOpenMeteoSimulator(options: OpenMeteoSimulatorOptions = {}
       originalFetch = null;
     },
     stats: () => summarizeRecords(requests),
+    maxWeightedInWindow,
     statsSince: (sinceIndex: number) => summarizeRecords(requests.slice(sinceIndex)),
     mark: () => requests.length,
     requests

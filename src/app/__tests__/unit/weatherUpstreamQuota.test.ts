@@ -1,0 +1,156 @@
+/** @jest-environment node */
+/**
+ * Open-Meteo free-tier quota: multi-location batching must pace by weighted calls
+ * (locations × days/14 × variables/10), not by HTTP requests.
+ */
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { afterAll, afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { createOpenMeteoSimulator } from '../utils/openMeteoSimulator';
+import { driveUntil } from '../utils/weatherFanoutHarness';
+
+type WeatherModule = typeof import('@/app/services/weatherService');
+
+jest.mock('server-only', () => ({}));
+
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weather-quota-test-'));
+const originalTestDataDir = process.env.TEST_DATA_DIR;
+process.env.TEST_DATA_DIR = tempDir;
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const weatherModule: WeatherModule = require('@/app/services/weatherService');
+const { weatherService, weatherServiceTestUtils, UpstreamQuotaExhaustedError } = weatherModule;
+
+const NOW_MS = Date.parse('2026-12-06T11:00:00.000Z');
+const TODAY = '2026-12-06';
+const originalFetch = global.fetch;
+
+beforeEach(() => {
+  jest.useFakeTimers({ now: NOW_MS, doNotFake: ['setImmediate', 'clearImmediate', 'nextTick', 'queueMicrotask'] });
+  fs.rmSync(path.join(tempDir, 'weather'), { recursive: true, force: true });
+  weatherServiceTestUtils.resetRateLimitStateForTests();
+  jest.spyOn(console, 'log').mockImplementation(() => {});
+  jest.spyOn(Math, 'random').mockReturnValue(0.5);
+});
+
+afterEach(() => {
+  weatherServiceTestUtils.resetRateLimitStateForTests();
+  jest.useRealTimers();
+  jest.restoreAllMocks();
+  global.fetch = originalFetch;
+});
+
+afterAll(() => {
+  fs.rmSync(tempDir, { recursive: true, force: true });
+  if (originalTestDataDir === undefined) delete process.env.TEST_DATA_DIR;
+  else process.env.TEST_DATA_DIR = originalTestDataDir;
+});
+
+/** 200 distinct cold points, unique per `batch` index. */
+function coldBatch(batch: number): Array<[number, number]> {
+  return Array.from({ length: 200 }, (_, i) => [-80 + batch * 0.37 + (i % 20) * 0.01, -170 + Math.floor(i / 20) * 0.01 + batch * 0.003]);
+}
+
+function fiftyLocationUrl(): string {
+  const lats = Array.from({ length: 50 }, (_, i) => -40 + i * 0.5);
+  return weatherServiceTestUtils.buildOpenMeteoDailyUrl(lats, lats.map(n => n + 100), TODAY, TODAY, 'forecast');
+}
+
+describe('weighted upstream quota', () => {
+  it('weighs requests like Open-Meteo: locations × max(1, days/14) × max(1, variables/10)', () => {
+    const { upstreamRequestWeight, buildOpenMeteoDailyUrl } = weatherServiceTestUtils;
+    expect(upstreamRequestWeight(fiftyLocationUrl())).toBe(50);
+    expect(upstreamRequestWeight(buildOpenMeteoDailyUrl([1], [2], '2026-01-01', '2026-01-28', 'archive'))).toBe(2);
+    expect(upstreamRequestWeight('https://upstream.test/no-params')).toBe(1);
+  });
+
+  it('serves a normal 200-point cold map at once with four multi-location requests', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    let done = false;
+    let outcome: Awaited<ReturnType<typeof weatherService.getTodayWeatherBatch>> | null = null;
+    void weatherService.getTodayWeatherBatch(coldBatch(0)).then(result => {
+      outcome = result;
+      done = true;
+    });
+    await driveUntil(() => done, 60_000, 'single map');
+    expect(Object.keys(outcome!.results)).toHaveLength(200);
+    expect(sim.stats()).toMatchObject({ httpRequests: 4, weightedCalls: 200, rateLimited: 0 });
+    // 1 req/s spacing only; no quota wait.
+    expect(Date.now() - NOW_MS).toBeLessThanOrEqual(4_000);
+  });
+
+  it('keeps sustained concurrent 200-point cold batches under the per-minute limit (no 429)', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    const runs: Array<Promise<unknown>> = [];
+    let settled = 0;
+    let batch = 0;
+    // Three concurrent cold 200-point maps every 15 s for a minute (2,400 cold points).
+    for (let wave = 0; wave < 4; wave++) {
+      jest.setSystemTime(NOW_MS + wave * 15_000);
+      for (let i = 0; i < 3; i++) {
+        runs.push(weatherService.getTodayWeatherBatch(coldBatch(batch++)).finally(() => {
+          settled++;
+        }));
+      }
+      if (wave < 3) await driveUntil(() => Date.now() >= NOW_MS + (wave + 1) * 15_000 || settled === runs.length, 60_000, `wave ${wave}`);
+    }
+    await driveUntil(() => settled === runs.length, 10 * 60_000, 'all waves');
+    await Promise.all(runs);
+
+    expect(sim.stats().rateLimited).toBe(0);
+    expect(sim.maxWeightedInWindow(60_000)).toBeLessThanOrEqual(weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_MINUTE);
+    expect(sim.stats().weightedCalls).toBeLessThanOrEqual(weatherModule.MAX_INTERACTIVE_COLD_BATCH_POINTS_PER_MINUTE * 2);
+  }, 60_000);
+
+  it('stays under the hourly and daily caps and fails fast once the process budget is spent', async () => {
+    const sim = createOpenMeteoSimulator({ latencyMs: 50 });
+    sim.install();
+    const outcomes: string[] = [];
+    const enqueue = (count: number): Array<Promise<void>> => Array.from({ length: count }, () =>
+      weatherServiceTestUtils.rateLimitedFetch(fiftyLocationUrl(), 'background').then(
+        response => {
+          outcomes.push(String(response.status));
+        },
+        (error: unknown) => {
+          outcomes.push(error instanceof UpstreamQuotaExhaustedError ? 'quota' : `error:${String(error)}`);
+        }
+      ));
+
+    // 120 × 50 locations = 6,000 weighted calls requested at once.
+    await driveUntilSettled(enqueue(120));
+    expect(outcomes.filter(o => o === '200')).toHaveLength(weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_HOUR / 50);
+    expect(outcomes.filter(o => o === 'quota')).toHaveLength(120 - weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_HOUR / 50);
+
+    // Next hour: the hourly window frees, the daily budget allows one more hour's worth.
+    jest.setSystemTime(NOW_MS + 61 * 60_000);
+    outcomes.length = 0;
+    await driveUntilSettled(enqueue(120));
+    expect(outcomes.filter(o => o === '200')).toHaveLength(
+      (weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_DAY - weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_HOUR) / 50
+    );
+
+    // Later the same day: the daily budget is spent, nothing reaches upstream.
+    jest.setSystemTime(NOW_MS + 4 * 60 * 60_000);
+    const before = sim.mark();
+    outcomes.length = 0;
+    await driveUntilSettled(enqueue(10));
+    expect(outcomes).toEqual(Array(10).fill('quota'));
+    expect(sim.statsSince(before).httpRequests).toBe(0);
+
+    expect(sim.stats().rateLimited).toBe(0);
+    expect(sim.maxWeightedInWindow(60_000)).toBeLessThanOrEqual(600);
+    expect(sim.maxWeightedInWindow(60 * 60_000)).toBeLessThanOrEqual(5_000);
+    expect(sim.maxWeightedInWindow(24 * 60 * 60_000)).toBeLessThanOrEqual(10_000);
+  }, 60_000);
+});
+
+async function driveUntilSettled(promises: Array<Promise<void>>): Promise<void> {
+  let settled = false;
+  void Promise.all(promises).then(() => {
+    settled = true;
+  });
+  await driveUntil(() => settled, 3 * 60 * 60_000, 'quota drive');
+}
