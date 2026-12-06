@@ -1,3 +1,5 @@
+import { isValidWeatherPointKey } from '@/app/lib/weatherPointKey';
+
 export type TodayWeatherBlock = {
   icon: string;
   temp?: number | null;
@@ -98,7 +100,9 @@ export function createTodayWeatherStore({
       };
     },
     load: pointKeys => {
-      const unique = Array.from(new Set(pointKeys));
+      // Invalid keys (e.g. NaN or out-of-range stored coordinates) would make the route reject
+      // the whole 200-point chunk with 400.
+      const unique = Array.from(new Set(pointKeys)).filter(isValidWeatherPointKey);
       return unique.length > 0 ? request(unique, false) : Promise.resolve();
     },
     dispose: () => {

@@ -15,6 +15,10 @@ function pointsOf(url: string): string[] {
   return (params.get('points') ?? '').split(';');
 }
 
+const A = '1.0000,1.0000';
+const B = '2.0000,2.0000';
+const C = '3.0000,3.0000';
+
 describe('createTodayWeatherStore', () => {
   afterEach(() => {
     jest.useRealTimers();
@@ -39,10 +43,22 @@ describe('createTodayWeatherStore', () => {
     expect(store.get('1.0000,2.0000')).toEqual({ icon: '☀️', temp: 12.4, description: 'Clear sky' });
   });
 
+  it('drops invalid point keys instead of sending a chunk the route would reject', async () => {
+    const fetchImpl = jest.fn(async () => jsonResponse({ data: { results: {}, pending: [] } }));
+    const store = createTodayWeatherStore({ date: '2026-12-06', fetchImpl: fetchImpl as unknown as typeof fetch });
+    await store.load(['1.0000,2.0000', 'NaN,NaN', '95.0000,0.0000', '0.0000,-181.0000', '-3.5000,4.2500']);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(pointsOf(String((fetchImpl.mock.calls[0] as unknown[])[0]))).toEqual(['1.0000,2.0000', '-3.5000,4.2500']);
+
+    fetchImpl.mockClear();
+    await store.load(['NaN,NaN']);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('splits more than 200 points into several requests', async () => {
     const fetchImpl = jest.fn(async () => jsonResponse({ data: { results: {}, pending: [] } }));
     const store = createTodayWeatherStore({ date: '2026-12-06', fetchImpl: fetchImpl as unknown as typeof fetch });
-    const keys = Array.from({ length: 450 }, (_, i) => `${i}.0000,0.0000`);
+    const keys = Array.from({ length: 450 }, (_, i) => `${i % 90}.0000,${Math.floor(i / 90)}.0000`);
     await store.load(keys);
     const sizes = fetchImpl.mock.calls.map(call => pointsOf(String((call as unknown[])[0])).length);
     expect(sizes).toEqual([200, 200, 50]);
@@ -51,26 +67,26 @@ describe('createTodayWeatherStore', () => {
   it('retries pending points exactly once after the retry delay', async () => {
     jest.useFakeTimers();
     const fetchImpl = jest.fn()
-      .mockResolvedValueOnce(jsonResponse({ data: { results: { a: weather(1) }, pending: ['b', 'c'] } }))
-      .mockResolvedValueOnce(jsonResponse({ data: { results: { b: weather(2) }, pending: ['c'] } }));
+      .mockResolvedValueOnce(jsonResponse({ data: { results: { [A]: weather(1) }, pending: [B, C] } }))
+      .mockResolvedValueOnce(jsonResponse({ data: { results: { [B]: weather(2) }, pending: [C] } }));
     const store = createTodayWeatherStore({ date: '2026-12-06', fetchImpl: fetchImpl as unknown as typeof fetch, pendingRetryMs: 5000 });
 
-    await store.load(['a', 'b', 'c']);
+    await store.load([A, B, C]);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     await jest.advanceTimersByTimeAsync(5000);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
-    expect(pointsOf(String(fetchImpl.mock.calls[1][0]))).toEqual(['b', 'c']);
-    expect(store.get('b')?.temp).toBe(2);
+    expect(pointsOf(String(fetchImpl.mock.calls[1][0]))).toEqual([B, C]);
+    expect(store.get(B)?.temp).toBe(2);
     await jest.advanceTimersByTimeAsync(20_000);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
-    expect(store.get('c')).toBeUndefined();
+    expect(store.get(C)).toBeUndefined();
   });
 
   it('cancels the retry and stops notifying after dispose', async () => {
     jest.useFakeTimers();
-    const fetchImpl = jest.fn().mockResolvedValue(jsonResponse({ data: { results: {}, pending: ['a'] } }));
+    const fetchImpl = jest.fn().mockResolvedValue(jsonResponse({ data: { results: {}, pending: [A] } }));
     const store = createTodayWeatherStore({ date: '2026-12-06', fetchImpl: fetchImpl as unknown as typeof fetch });
-    await store.load(['a']);
+    await store.load([A]);
     store.dispose();
     await jest.advanceTimersByTimeAsync(10_000);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
@@ -82,19 +98,19 @@ describe('createTodayWeatherStore', () => {
       .mockResolvedValueOnce(jsonResponse({ data: { results: {}, pending: [] } }, 503))
       .mockRejectedValueOnce(new Error('offline'));
     const store = createTodayWeatherStore({ date: '2026-12-06', fetchImpl: fetchImpl as unknown as typeof fetch, maxPointsPerRequest: 1 });
-    await expect(store.load(['a', 'b'])).resolves.toBeUndefined();
-    expect(store.get('a')).toBeUndefined();
+    await expect(store.load([A, B])).resolves.toBeUndefined();
+    expect(store.get(A)).toBeUndefined();
     expect(debugSpy).toHaveBeenCalled();
     debugSpy.mockRestore();
   });
 
   it('unsubscribe stops a listener from being called', async () => {
-    const fetchImpl = jest.fn(async () => jsonResponse({ data: { results: { a: weather(1) }, pending: [] } }));
+    const fetchImpl = jest.fn(async () => jsonResponse({ data: { results: { [A]: weather(1) }, pending: [] } }));
     const store = createTodayWeatherStore({ date: '2026-12-06', fetchImpl: fetchImpl as unknown as typeof fetch });
     const listener = jest.fn();
-    const unsubscribe = store.subscribe('a', listener);
+    const unsubscribe = store.subscribe(A, listener);
     unsubscribe();
-    await store.load(['a']);
+    await store.load([A]);
     expect(listener).not.toHaveBeenCalled();
   });
 });

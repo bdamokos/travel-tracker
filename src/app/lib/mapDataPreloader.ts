@@ -6,6 +6,7 @@ import { wikipediaService } from '@/app/services/wikipediaService';
 import { weatherService } from '@/app/services/weatherService';
 import { listAllTrips, loadUnifiedTripData } from '@/app/lib/unifiedDataService';
 import { generateWikipediaFilename } from '@/app/lib/wikipediaUtils';
+import { isValidWeatherPoint } from '@/app/lib/weatherPointKey';
 
 type NormalizedLocation = Location & {
   date: Date;
@@ -150,6 +151,8 @@ export async function precalculateMapDynamicData(targets?: LocationEnrichmentTar
   // warm-up runs at background priority so user requests overtake it in the upstream queue.
   const todayPoints = new Map<string, [number, number]>();
   for (const location of normalizedTargets) {
+    // One out-of-range stored coordinate must not fail the whole batched warm-up.
+    if (!isValidWeatherPoint(location.coordinates)) continue;
     const key = buildTodayWeatherKey(location.coordinates, todayISO);
     if (!todayPoints.has(key)) todayPoints.set(key, location.coordinates);
   }
