@@ -35,7 +35,8 @@ describe('rateLimitedFetch priority', () => {
     ];
     await jest.advanceTimersByTimeAsync(10_000);
     await Promise.all(requests);
-    expect(order).toEqual(['bg-1', 'int-1', 'int-2', 'bg-2', 'bg-3']);
+    // The pump picks only once a slot is free, so requests queued together compete by priority.
+    expect(order).toEqual(['int-1', 'int-2', 'bg-1', 'bg-2', 'bg-3']);
   });
 
   it('keeps 1 request per second spacing across classes', async () => {
@@ -66,7 +67,16 @@ describe('rateLimitedFetch priority', () => {
     ref.priority = 'interactive';
     await jest.advanceTimersByTimeAsync(10_000);
     await Promise.all(requests);
-    expect(order).toEqual(['bg-1', 'bg-3-shared', 'bg-2']);
+    expect(order).toEqual(['bg-3-shared', 'bg-1', 'bg-2']);
+  });
+
+  it('does not preempt a request that is already being served', async () => {
+    const first = weatherServiceTestUtils.rateLimitedFetch('bg-1', 'background');
+    await jest.advanceTimersByTimeAsync(0);
+    const second = weatherServiceTestUtils.rateLimitedFetch('int-1', 'interactive');
+    await jest.advanceTimersByTimeAsync(10_000);
+    await Promise.all([first, second]);
+    expect(order).toEqual(['bg-1', 'int-1']);
   });
 
   it('rejects a queued request when fetch throws and keeps serving the queue', async () => {
