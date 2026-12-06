@@ -513,7 +513,7 @@ function resetRateLimitStateForTests(): void {
   inFlightFetches.clear();
 }
 
-async function readCache(key: string): Promise<CacheEntry | null> {
+async function readCache(key: string, options?: { includeExpired?: boolean }): Promise<CacheEntry | null> {
   try {
     await ensureDir();
     const file = path.join(DATA_DIR, `${key}.json`);
@@ -523,7 +523,7 @@ async function readCache(key: string): Promise<CacheEntry | null> {
     // Filter out expired per-day entries
     const today = new Date();
     const filtered = parsed.summary.dailyWeather.filter(d => {
-      if (!d.expiresAt) return true;
+      if (!d.expiresAt || options?.includeExpired) return true;
       const exp = parseISO(d.expiresAt);
       return isValid(exp) && isAfter(exp, today);
     });
@@ -866,7 +866,9 @@ async function fetchOpenMeteoDaily(
     const result = mapOpenMeteoDailyRows(json, coords, endpoint);
     log('fetchOpenMeteoDaily:success', { endpoint, count: result.length, lat, lon, startISO, endISO });
     return result;
-  } catch {
+  } catch (error) {
+    // Quota exhaustion is not "no data": callers must not cache or serve an empty result for it.
+    if (error instanceof UpstreamQuotaExhaustedError) throw error;
     log('fetchOpenMeteoDaily:error', { endpoint, lat, lon, startISO, endISO });
     return [];
   }
@@ -1227,6 +1229,36 @@ class WeatherService {
       log('cache:skip', { key, reasons });
     }
 
+    let fetched: WeatherData[];
+    try {
+      fetched = await this.fetchOrJoin(location, startISO, endISO, key, priority);
+    } catch (error) {
+      if (!(error instanceof UpstreamQuotaExhaustedError)) throw error;
+      // Out of upstream budget: stale rows beat no rows; otherwise let the route answer 503.
+      const stale = await readCache(key, { includeExpired: true });
+      if (stale && stale.summary.dailyWeather.length > 0) {
+        log('cache:stale-on-quota', { key, count: stale.summary.dailyWeather.length });
+        return { ...stale.summary, summary: summarize(stale.summary.dailyWeather) };
+      }
+      throw error;
+    }
+
+    return {
+      locationId: location.id,
+      startDate: startISO,
+      endDate: endISO,
+      dailyWeather: fetched,
+      summary: summarize(fetched)
+    };
+  }
+
+  private async fetchOrJoin(
+    location: Location,
+    startISO: string,
+    endISO: string,
+    key: string,
+    priority: WeatherFetchPriority
+  ): Promise<WeatherData[]> {
     let fetched: WeatherData[] | null = null;
     for (let joins = 0; fetched === null && joins <= MAX_SINGLEFLIGHT_REJOINS; joins++) {
       const existing = inFlightFetches.get(key);
@@ -1248,14 +1280,7 @@ class WeatherService {
         priorityRef
       );
     }
-
-    return {
-      locationId: location.id,
-      startDate: startISO,
-      endDate: endISO,
-      dailyWeather: fetched,
-      summary: summarize(fetched)
-    };
+    return fetched;
   }
 
   private async fetchRangeWithFallbacks(
@@ -1492,6 +1517,9 @@ export const weatherServiceTestUtils = {
   upstreamQueueLength: (): number => upstreamQueue.length,
   upstreamRequestWeight,
   weightedCallsInLast: (windowMs: number): number => weightedCallsSince(Date.now() - windowMs),
+  recordUpstreamWeightForTests: (weight: number, at: number = Date.now()): void => {
+    upstreamCallLedger.push({ at, weight });
+  },
   mapOpenMeteoDailyRows,
   splitOpenMeteoLocationPayloads,
   buildOpenMeteoDailyUrl,

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   MAX_LOCATION_WEATHER_SPAN_DAYS,
+  UpstreamQuotaExhaustedError,
   daysBetweenInclusive,
   parseWeatherDateInput,
   weatherService
@@ -26,6 +27,27 @@ function stillWorking(): NextResponse {
       }
     }
   );
+}
+
+/** Seconds a client should wait after the process ran out of Open-Meteo budget. */
+const WEATHER_QUOTA_RETRY_AFTER_SECONDS = 300;
+
+function quotaExhausted(): NextResponse {
+  return NextResponse.json(
+    { success: false, error: 'Weather data is temporarily unavailable; retry later' },
+    {
+      status: 503,
+      headers: {
+        'Cache-Control': 'no-store',
+        'Retry-After': String(WEATHER_QUOTA_RETRY_AFTER_SECONDS)
+      }
+    }
+  );
+}
+
+/** Empty results must never be shared-cached: they would outlive the upstream recovery. */
+function weatherCacheControl(count: number, publicCacheControl: string): string {
+  return count > 0 ? publicCacheControl : 'no-store';
 }
 
 function parseForecastDays(value: string | null): number | null {
@@ -93,7 +115,7 @@ export async function GET(
         {
           headers: {
             // Forecast updates a few times a day; cache 30 minutes at CDN
-            'Cache-Control': 'public, max-age=0, s-maxage=1800, stale-while-revalidate=86400'
+            'Cache-Control': weatherCacheControl(list.length, 'public, max-age=0, s-maxage=1800, stale-while-revalidate=86400')
           }
         }
       );
@@ -129,12 +151,22 @@ export async function GET(
       {
         headers: {
           // Range queries combine historical/forecast; cache 2 hours at CDN
-          'Cache-Control': 'public, max-age=0, s-maxage=7200, stale-while-revalidate=86400'
+          'Cache-Control': weatherCacheControl(
+            summary.dailyWeather.length,
+            'public, max-age=0, s-maxage=7200, stale-while-revalidate=86400'
+          )
         }
       }
     );
   } catch (err) {
+    if (err instanceof UpstreamQuotaExhaustedError) {
+      console.warn('[WeatherAPI] upstream quota exhausted', err.message);
+      return quotaExhausted();
+    }
     console.error('[WeatherAPI] error', err);
-    return NextResponse.json({ success: false, error: err instanceof Error ? err.message : 'Unknown error' }, { status: 500 });
+    return NextResponse.json(
+      { success: false, error: err instanceof Error ? err.message : 'Unknown error' },
+      { status: 500, headers: { 'Cache-Control': 'no-store' } }
+    );
   }
 }

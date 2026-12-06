@@ -154,3 +154,53 @@ async function driveUntilSettled(promises: Array<Promise<void>>): Promise<void> 
   });
   await driveUntil(() => settled, 3 * 60 * 60_000, 'quota drive');
 }
+
+describe('quota exhaustion reaches callers', () => {
+  const location = {
+    id: 'quota-loc',
+    name: 'Quota',
+    coordinates: [10, 20] as [number, number],
+    date: new Date('2026-12-06T12:00:00Z'),
+    endDate: new Date('2026-12-08T12:00:00Z')
+  };
+
+  it('rejects a cold range with UpstreamQuotaExhaustedError instead of resolving empty', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    weatherServiceTestUtils.recordUpstreamWeightForTests(weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_DAY);
+    let outcome: unknown = 'unsettled';
+    void weatherService.getWeatherForLocation(location as never).then(value => {
+      outcome = value;
+    }, (error: unknown) => {
+      outcome = error;
+    });
+    await driveUntil(() => outcome !== 'unsettled', 60_000, 'quota range');
+    expect(outcome).toBeInstanceOf(UpstreamQuotaExhaustedError);
+    expect(fs.existsSync(path.join(tempDir, 'weather'))
+      ? fs.readdirSync(path.join(tempDir, 'weather')).filter(f => f.endsWith('.json'))
+      : []).toEqual([]);
+  });
+
+  it('serves expired cached rows when the budget is exhausted', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    let first: Awaited<ReturnType<typeof weatherService.getWeatherForLocation>> | null = null;
+    void weatherService.getWeatherForLocation(location as never).then(value => {
+      first = value;
+    });
+    await driveUntil(() => first !== null, 60_000, 'warm range');
+    expect(first!.dailyWeather.length).toBeGreaterThan(0);
+
+    jest.setSystemTime(NOW_MS + 3 * 24 * 60 * 60_000);
+    weatherServiceTestUtils.recordUpstreamWeightForTests(weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_DAY);
+    let outcome: unknown = 'unsettled';
+    void weatherService.getWeatherForLocation(location as never).then(value => {
+      outcome = value;
+    }, (error: unknown) => {
+      outcome = error;
+    });
+    await driveUntil(() => outcome !== 'unsettled', 60_000, 'stale range');
+    expect(outcome).not.toBeInstanceOf(Error);
+    expect((outcome as typeof first)!.dailyWeather.map(d => d.date)).toEqual(first!.dailyWeather.map(d => d.date));
+  });
+});
