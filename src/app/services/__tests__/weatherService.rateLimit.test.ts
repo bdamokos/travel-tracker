@@ -1,6 +1,6 @@
 /** @jest-environment node */
 
-import { weatherServiceTestUtils } from '@/app/services/weatherService';
+import { UPSTREAM_REQUEST_TIMEOUT_MS, weatherServiceTestUtils } from '@/app/services/weatherService';
 
 function createJsonResponse(status: number, body: unknown, headers?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -29,8 +29,9 @@ describe('weatherService rate limit handling', () => {
       .mockResolvedValueOnce(createJsonResponse(200, { ok: true }));
     global.fetch = fetchMock as typeof fetch;
 
-    const timeoutSpy = jest.spyOn(global, 'setTimeout').mockImplementation(((handler: TimerHandler) => {
-      if (typeof handler === 'function') {
+    const timeoutSpy = jest.spyOn(global, 'setTimeout').mockImplementation(((handler: TimerHandler, ms?: number) => {
+      // Fire waits at once, but never the per-request timeout (it would abort every request).
+      if (typeof handler === 'function' && ms !== UPSTREAM_REQUEST_TIMEOUT_MS) {
         handler();
       }
       return 0 as unknown as NodeJS.Timeout;
@@ -52,8 +53,9 @@ describe('weatherService rate limit handling', () => {
       .mockResolvedValueOnce(createJsonResponse(200, { ok: true }));
     global.fetch = fetchMock as typeof fetch;
 
-    const timeoutSpy = jest.spyOn(global, 'setTimeout').mockImplementation(((handler: TimerHandler) => {
-      if (typeof handler === 'function') {
+    const timeoutSpy = jest.spyOn(global, 'setTimeout').mockImplementation(((handler: TimerHandler, ms?: number) => {
+      // Fire waits at once, but never the per-request timeout (it would abort every request).
+      if (typeof handler === 'function' && ms !== UPSTREAM_REQUEST_TIMEOUT_MS) {
         handler();
       }
       return 0 as unknown as NodeJS.Timeout;
