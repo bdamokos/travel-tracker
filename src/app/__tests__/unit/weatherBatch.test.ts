@@ -418,3 +418,39 @@ describe('batch upstream work bounds', () => {
     release();
   }, 30_000);
 });
+
+describe('single-flight after failures', () => {
+  it('lets several joiners of a failed batch share one replacement fetch', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const answer = fetchMock.getMockImplementation();
+    let release: () => void = () => {};
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    fetchMock.mockImplementationOnce(async () => {
+      await gate;
+      return new Response('{}', { status: 400 });
+    });
+    fetchMock.mockImplementation(answer!);
+    const batch = weatherService.getTodayWeatherBatch([[61, 62]]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const joiners = Array.from({ length: 5 }, () => weatherService.getWeatherForDate([61, 62], new Date()));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    release();
+    const [, ...singles] = await Promise.all([batch, ...joiners]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    singles.forEach(single => expect(single.date).toBe(todayISO));
+  });
+
+  it('propagates a failed full fetch to its joiners instead of an empty success', async () => {
+    installOpenMeteoMock();
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const fsPromises: typeof import('fs/promises') = require('fs/promises');
+    jest.spyOn(fsPromises, 'writeFile').mockRejectedValue(new Error('disk full'));
+    const base = { name: 'X', coordinates: [63, 64] as [number, number], date: new Date(), endDate: new Date() };
+    const first = weatherService.getWeatherForLocation({ ...base, id: 'first' } as never);
+    const second = weatherService.getWeatherForLocation({ ...base, id: 'second' } as never);
+    const outcomes = await Promise.allSettled([first, second]);
+    expect(outcomes.map(outcome => outcome.status)).toEqual(['rejected', 'rejected']);
+  });
+});

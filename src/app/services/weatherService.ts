@@ -314,11 +314,18 @@ type InFlightFetch = {
   priorityRef: WeatherPriorityRef;
 };
 
-/** An interactive caller joining background work promotes that work's queued upstream requests. */
+/**
+ * An interactive caller joining background work promotes that work's queued upstream requests.
+ * Batch entries never reject (failed points resolve empty); errors from full single-location
+ * fetches propagate so joiners do not serve an empty result as success.
+ */
 function joinInFlight(entry: InFlightFetch, priority: WeatherFetchPriority): Promise<WeatherData[]> {
   if (priority === 'interactive') entry.priorityRef.priority = 'interactive';
-  return entry.promise.catch((): WeatherData[] => []);
+  return entry.includesFallbacks ? entry.promise : entry.promise.catch((): WeatherData[] => []);
 }
+
+/** Bounds how many failed batch entries a single-location caller re-joins before fetching itself. */
+const MAX_SINGLEFLIGHT_REJOINS = 3;
 
 /** Single-flight registry: cache key → in-flight upstream work, so identical concurrent misses share one fetch. */
 const inFlightFetches = new Map<string, InFlightFetch>();
@@ -1051,11 +1058,13 @@ class WeatherService {
     }
 
     let fetched: WeatherData[] | null = null;
-    const existing = inFlightFetches.get(key);
-    if (existing) {
-      log('singleflight:join', { key });
+    for (let joins = 0; fetched === null && joins <= MAX_SINGLEFLIGHT_REJOINS; joins++) {
+      const existing = inFlightFetches.get(key);
+      if (!existing) break;
+      log('singleflight:join', { key, attempt: joins + 1 });
       const joined = await joinInFlight(existing, priority);
-      // A failed batch fetch did not try historical averages; do our own full fetch in that case.
+      // A failed batch fetch did not try historical averages. Re-check the registry: another
+      // joiner of the same failed entry may already have started the full fetch we can share.
       if (joined.length > 0 || existing.includesFallbacks) {
         fetched = joined;
       }
@@ -1242,7 +1251,9 @@ class WeatherService {
       for (const point of misses) {
         const existing = inFlightFetches.get(buildCacheKey(point.coords, dayISO, dayISO));
         if (existing) {
-          waits.push(joinInFlight(existing, priority).then(rows => settlePoint(point, rows)));
+          waits.push(joinInFlight(existing, priority)
+            .catch((): WeatherData[] => [])
+            .then(rows => settlePoint(point, rows)));
         } else {
           toFetch.push(point);
         }
