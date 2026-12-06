@@ -385,12 +385,8 @@ describe('Trip Data Isolation - Comprehensive Integration Tests', () => {
             expect(location?.costTrackingLinks?.[0].expenseId).toBe('valid-expense');
 
             // Verify cleanup was logged
-            expect(consoleSpy).toHaveBeenCalledWith(
-                'Trip migration-test-trip v3→v4 migration cleanup:',
-                expect.arrayContaining([
-                    'Removed invalid expense link invalid-cross-trip-expense from location valid-location'
-                ])
-            );
+            expect(consoleSpy).toHaveBeenCalledWith('Trip migration-test-trip v3→v4 migration cleanup: 1 invalid expense link');
+            expect(JSON.stringify(consoleSpy.mock.calls)).not.toContain('invalid-cross-trip-expense');
 
             consoleSpy.mockRestore();
         });
