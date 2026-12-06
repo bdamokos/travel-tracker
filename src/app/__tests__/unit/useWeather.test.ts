@@ -104,4 +104,39 @@ describe('useWeather', () => {
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('shows the stay weather before today\'s extra request finishes, then merges today in', async () => {
+    const pastLocation = {
+      ...location,
+      date: new Date('2025-03-01T12:00:00.000Z'),
+      endDate: new Date('2025-03-03T12:00:00.000Z')
+    } as unknown as Location;
+    const pastSummary = { ...rangeSummary, startDate: '2025-03-01', endDate: '2025-03-03', dailyWeather: [{ date: '2025-03-01' }] };
+    let releaseToday: () => void = () => {};
+    const todayGate = new Promise<void>(resolve => {
+      releaseToday = resolve;
+    });
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+      if (String(input).startsWith('/api/weather/date')) {
+        await todayGate;
+        return response(200, { success: true, data: { dailyWeather: [{ date: todayISO }] } });
+      }
+      return response(200, { success: true, data: pastSummary });
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const { result } = renderHook(() => useWeather(pastLocation));
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(100);
+    });
+    expect(calledUrls(fetchMock).some(url => url.startsWith('/api/weather/date'))).toBe(true);
+    expect(result.current.data).toEqual(pastSummary);
+    expect(result.current.loading).toBe(false);
+
+    await act(async () => {
+      releaseToday();
+      await jest.advanceTimersByTimeAsync(100);
+    });
+    expect(result.current.data?.dailyWeather.map(d => d.date)).toEqual(['2025-03-01', todayISO]);
+  });
 });

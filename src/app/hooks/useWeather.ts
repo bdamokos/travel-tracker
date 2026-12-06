@@ -100,34 +100,33 @@ export function useWeather(location: Location | null): UseWeatherResult {
       const json: WeatherAPIResponse = await res.json();
 
       if (json.success && json.data) {
-        let base = json.data;
+        const base = json.data;
+        // Show the stay weather at once; today's single-day weather (when outside the stay) merges in later.
+        setData(base);
+        if (abortRef.current === controller) setLoading(false);
 
-        // If today is outside the stay window, also fetch today's single-day weather and merge it in
         const todayISO = new Date().toISOString().slice(0, 10);
-        const startISO = base.startDate;
-        const endISO = base.endDate;
-        const isTodayInRange = todayISO >= startISO && todayISO <= endISO;
+        const isTodayInRange = todayISO >= base.startDate && todayISO <= base.endDate;
 
         if (!isTodayInRange && todayUrl) {
           try {
             const tRes = await fetch(todayUrl, { signal: controller.signal, cache: 'no-store' });
             const tJson: { success: boolean; data?: { dailyWeather?: WeatherData[] }; error?: string } = await tRes.json();
             const today = tJson?.data?.dailyWeather?.[0];
-            if (tJson.success && today) {
-              const exists = base.dailyWeather.some(d => d.date === today.date);
-              const mergedDaily = exists ? base.dailyWeather : [...base.dailyWeather, today];
-              // Keep base.summary as-is (represents stay window). Only extend daily list for UI.
-              base = {
-                ...base,
-                dailyWeather: mergedDaily.sort((a, b) => a.date.localeCompare(b.date))
-              };
+            if (tJson.success && today && abortRef.current === controller && !controller.signal.aborted) {
+              // Keep summary as-is (represents the stay window); only extend the daily list for the UI.
+              setData(prev => {
+                if (prev !== base || base.dailyWeather.some(d => d.date === today.date)) return prev;
+                return {
+                  ...base,
+                  dailyWeather: [...base.dailyWeather, today].sort((a, b) => a.date.localeCompare(b.date))
+                };
+              });
             }
           } catch {
             // Non-fatal; keep base data
           }
         }
-
-        setData(base);
       } else {
         // Never present today's single-day weather as the stay summary for a failed range.
         setError(json.error || 'Failed to fetch weather');
