@@ -10,6 +10,8 @@ type TodayWeatherBatchResponse = {
   data?: {
     results?: Record<string, { conditions?: { icon?: string; description?: string }; temperature?: { average?: number | null } }>;
     pending?: string[];
+    /** Server hint for when pending points are worth asking for again. */
+    retryAfterMs?: number;
   };
 };
 
@@ -29,29 +31,35 @@ export type TodayWeatherStoreOptions = {
   fetchImpl?: typeof fetch;
   maxPointsPerRequest?: number;
   pendingRetryMs?: number;
+  /** Total time pending points keep being retried, measured from the first response. */
+  pendingRetryWindowMs?: number;
 };
 
 export const TODAY_WEATHER_BATCH_MAX_POINTS = 200;
 export const TODAY_WEATHER_PENDING_RETRY_MS = 5000;
+export const TODAY_WEATHER_PENDING_RETRY_WINDOW_MS = 70_000;
+export const TODAY_WEATHER_MAX_PENDING_RETRIES = 6;
 
 /**
  * Client-side store for today's marker weather: one batch request per 200 unique points, popups
- * subscribe per point, and points the server reports as `pending` are retried once.
+ * subscribe per point, and points the server reports as `pending` are retried with backoff
+ * (honouring the server's `retryAfterMs` hint) for up to ~70 s.
  */
 export function createTodayWeatherStore({
   date,
   fetchImpl,
   maxPointsPerRequest = TODAY_WEATHER_BATCH_MAX_POINTS,
-  pendingRetryMs = TODAY_WEATHER_PENDING_RETRY_MS
+  pendingRetryMs = TODAY_WEATHER_PENDING_RETRY_MS,
+  pendingRetryWindowMs = TODAY_WEATHER_PENDING_RETRY_WINDOW_MS
 }: TodayWeatherStoreOptions): TodayWeatherStore {
   const weatherByPoint = new Map<string, TodayWeatherBlock>();
   const listeners = new Map<string, Set<() => void>>();
-  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  const retryTimers = new Set<ReturnType<typeof setTimeout>>();
   let disposed = false;
   let activeRequests = 0;
   let idleWaiters: Array<() => void> = [];
 
-  const isIdle = (): boolean => disposed || (activeRequests === 0 && retryTimer === null);
+  const isIdle = (): boolean => disposed || (activeRequests === 0 && retryTimers.size === 0);
   const notifyIfIdle = (): void => {
     if (!isIdle()) return;
     const waiters = idleWaiters;
@@ -64,19 +72,23 @@ export function createTodayWeatherStore({
     listeners.get(pointKey)?.forEach(listener => listener());
   };
 
-  const request = async (pointKeys: string[], isRetry: boolean): Promise<void> => {
+  /** `startedAt`: when the first response for these points arrived (the retry window's origin). */
+  type RetryState = { attempt: number; startedAt: number | null };
+
+  const request = async (pointKeys: string[], retry: RetryState): Promise<void> => {
     activeRequests++;
     try {
-      await requestChunks(pointKeys, isRetry);
+      await requestChunks(pointKeys, retry);
     } finally {
       activeRequests--;
       notifyIfIdle();
     }
   };
 
-  const requestChunks = async (pointKeys: string[], isRetry: boolean): Promise<void> => {
+  const requestChunks = async (pointKeys: string[], retry: RetryState): Promise<void> => {
     const doFetch = fetchImpl ?? fetch;
     const pending: string[] = [];
+    let retryAfterHintMs = 0;
     for (let i = 0; i < pointKeys.length; i += maxPointsPerRequest) {
       if (disposed) return;
       const chunk = pointKeys.slice(i, i + maxPointsPerRequest);
@@ -96,16 +108,25 @@ export function createTodayWeatherStore({
         if (Array.isArray(json.data?.pending)) {
           pending.push(...json.data.pending);
         }
+        const hint = json.data?.retryAfterMs;
+        if (typeof hint === 'number' && Number.isFinite(hint) && hint > 0) {
+          retryAfterHintMs = Math.max(retryAfterHintMs, hint);
+        }
       } catch (error) {
         console.debug('Failed to fetch weather data:', error);
       }
     }
-    if (!isRetry && pending.length > 0 && !disposed) {
-      retryTimer = setTimeout(() => {
-        retryTimer = null;
-        void request(pending, true);
-      }, pendingRetryMs);
-    }
+    if (pending.length === 0 || disposed || retry.attempt >= TODAY_WEATHER_MAX_PENDING_RETRIES) return;
+    const startedAt = retry.startedAt ?? Date.now();
+    const remainingMs = pendingRetryWindowMs - (Date.now() - startedAt);
+    if (remainingMs <= 0) return;
+    const backoffMs = pendingRetryMs * 2 ** retry.attempt;
+    const delayMs = Math.min(remainingMs, Math.max(backoffMs, retryAfterHintMs));
+    const timer = setTimeout(() => {
+      retryTimers.delete(timer);
+      void request(pending, { attempt: retry.attempt + 1, startedAt });
+    }, delayMs);
+    retryTimers.add(timer);
   };
 
   return {
@@ -128,14 +149,12 @@ export function createTodayWeatherStore({
       // Invalid keys (e.g. NaN or out-of-range stored coordinates) would make the route reject
       // the whole 200-point chunk with 400.
       const unique = Array.from(new Set(pointKeys)).filter(isValidWeatherPointKey);
-      return unique.length > 0 ? request(unique, false) : Promise.resolve();
+      return unique.length > 0 ? request(unique, { attempt: 0, startedAt: null }) : Promise.resolve();
     },
     dispose: () => {
       disposed = true;
-      if (retryTimer) {
-        clearTimeout(retryTimer);
-        retryTimer = null;
-      }
+      retryTimers.forEach(timer => clearTimeout(timer));
+      retryTimers.clear();
       listeners.clear();
       notifyIfIdle();
     }

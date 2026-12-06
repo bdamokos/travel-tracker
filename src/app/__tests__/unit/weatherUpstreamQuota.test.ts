@@ -376,3 +376,31 @@ describe('minute budget priority', () => {
     expect(Date.now()).toBeGreaterThanOrEqual(NOW_MS + 59_000);
   });
 });
+
+describe('batch retry hint', () => {
+  it('tells clients when cold points over the per-minute limit are worth asking for again', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    const limit = weatherModule.MAX_INTERACTIVE_COLD_BATCH_POINTS_PER_MINUTE;
+    const firstPoints = coldBatch(0).slice(0, Math.min(200, limit));
+    let first: Awaited<ReturnType<typeof weatherService.getTodayWeatherBatch>> | null = null;
+    void weatherService.getTodayWeatherBatch(firstPoints).then(result => {
+      first = result;
+    });
+    await driveUntil(() => first !== null, 60_000, 'first batch');
+    expect(first!.pending).toEqual([]);
+    expect(first!.retryAfterMs).toBeUndefined();
+
+    const startedAt = Date.now();
+    const elapsedSinceFirst = startedAt - NOW_MS;
+    let second: Awaited<ReturnType<typeof weatherService.getTodayWeatherBatch>> | null = null;
+    void weatherService.getTodayWeatherBatch(coldBatch(1)).then(result => {
+      second = result;
+    });
+    await driveUntil(() => second !== null, 60_000, 'second batch');
+    expect(second!.pending.length).toBeGreaterThan(0);
+    // The budget frees one minute after the first batch was admitted.
+    expect(second!.retryAfterMs).toBeGreaterThanOrEqual(60_000 - elapsedSinceFirst - 1_000);
+    expect(second!.retryAfterMs).toBeLessThanOrEqual(60_001);
+  });
+});

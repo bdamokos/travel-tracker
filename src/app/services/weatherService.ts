@@ -560,6 +560,17 @@ function trackInFlight(
 export const MAX_INTERACTIVE_COLD_BATCH_POINTS_PER_MINUTE = Math.max(1, Math.floor(UPSTREAM_WEIGHTED_CALLS_PER_MINUTE * 0.8));
 let interactiveColdPointLedger: Array<{ at: number; points: number }> = [];
 
+/** Milliseconds until the rolling cold-point budget has room for `points` (0 when it has now). */
+function interactiveColdBudgetRetryMs(points: number, now: number): number {
+  let budget = interactiveColdPointBudget(now);
+  if (budget >= points) return 0;
+  for (const entry of interactiveColdPointLedger) {
+    budget += entry.points;
+    if (budget >= points) return Math.max(0, entry.at + MINUTE_MS - now + 1);
+  }
+  return MINUTE_MS;
+}
+
 function interactiveColdPointBudget(now: number): number {
   interactiveColdPointLedger = interactiveColdPointLedger.filter(entry => entry.at > now - MINUTE_MS);
   const used = interactiveColdPointLedger.reduce((sum, entry) => sum + entry.points, 0);
@@ -1141,7 +1152,12 @@ export type WeatherBatchResult = {
   pending: string[];
   /** Points for which no weather could be obtained. */
   unavailable: string[];
+  /** Present when `pending` is non-empty: when asking again is likely to make progress. */
+  retryAfterMs?: number;
 };
+
+/** Default retry hint for points still pending because the response deadline passed. */
+export const BATCH_PENDING_RETRY_AFTER_MS = 5_000;
 
 export type WeatherBatchOptions = {
   date?: Date;
@@ -1493,7 +1509,9 @@ class WeatherService {
     const pending = ordered
       .map(p => p.key)
       .filter(key => !snapshotResults[key] && !unavailable.has(key));
-    return { date: dayISO, results: snapshotResults, pending, unavailable: snapshotUnavailable };
+    if (pending.length === 0) return { date: dayISO, results: snapshotResults, pending, unavailable: snapshotUnavailable };
+    const retryAfterMs = Math.max(BATCH_PENDING_RETRY_AFTER_MS, interactiveColdBudgetRetryMs(pending.length, Date.now()));
+    return { date: dayISO, results: snapshotResults, pending, unavailable: snapshotUnavailable, retryAfterMs };
   }
 
   private async fillTodayWeatherBatch(

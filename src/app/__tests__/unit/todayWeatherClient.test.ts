@@ -64,22 +64,46 @@ describe('createTodayWeatherStore', () => {
     expect(sizes).toEqual([200, 200, 50]);
   });
 
-  it('retries pending points exactly once after the retry delay', async () => {
+  it('keeps retrying pending points with backoff, honouring the server hint, for about 70 s', async () => {
     jest.useFakeTimers();
     const fetchImpl = jest.fn()
-      .mockResolvedValueOnce(jsonResponse({ data: { results: { [A]: weather(1) }, pending: [B, C] } }))
-      .mockResolvedValueOnce(jsonResponse({ data: { results: { [B]: weather(2) }, pending: [C] } }));
+      .mockResolvedValueOnce(jsonResponse({ data: { results: { [A]: weather(1) }, pending: [B, C], retryAfterMs: 30_000 } }))
+      .mockResolvedValueOnce(jsonResponse({ data: { results: { [B]: weather(2) }, pending: [C], retryAfterMs: 5_000 } }))
+      .mockResolvedValue(jsonResponse({ data: { results: {}, pending: [C], retryAfterMs: 5_000 } }));
     const store = createTodayWeatherStore({ date: '2026-12-06', fetchImpl: fetchImpl as unknown as typeof fetch, pendingRetryMs: 5000 });
 
     await store.load([A, B, C]);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
-    await jest.advanceTimersByTimeAsync(5000);
+    // The server's 30 s hint wins over the 5 s base delay.
+    await jest.advanceTimersByTimeAsync(29_999);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(pointsOf(String(fetchImpl.mock.calls[1][0]))).toEqual([B, C]);
     expect(store.get(B)?.temp).toBe(2);
+    // Backoff (10 s, then 20 s) continues for C, capped by the ~70 s window.
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
     await jest.advanceTimersByTimeAsync(20_000);
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+    await jest.advanceTimersByTimeAsync(120_000);
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+    expect(pointsOf(String(fetchImpl.mock.calls[4][0]))).toEqual([C]);
+    await expect(store.whenIdle()).resolves.toBeUndefined();
+  });
+
+  it('cancels backoff retries on dispose', async () => {
+    jest.useFakeTimers();
+    const fetchImpl = jest.fn().mockResolvedValue(jsonResponse({ data: { results: {}, pending: [A], retryAfterMs: 5_000 } }));
+    const store = createTodayWeatherStore({ date: '2026-12-06', fetchImpl: fetchImpl as unknown as typeof fetch, pendingRetryMs: 5000 });
+    await store.load([A]);
+    await jest.advanceTimersByTimeAsync(5_000);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
-    expect(store.get(C)).toBeUndefined();
+    store.dispose();
+    await jest.advanceTimersByTimeAsync(120_000);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
   it('whenIdle resolves only after the pending retry has finished', async () => {

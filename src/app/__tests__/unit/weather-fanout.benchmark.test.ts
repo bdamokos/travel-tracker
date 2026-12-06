@@ -12,6 +12,8 @@
  */
 import fs from 'fs';
 import { afterAll, afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { WEATHER_BATCH_DEADLINE_MS } from '@/app/lib/weatherBatchParams';
+import { TODAY_WEATHER_PENDING_RETRY_WINDOW_MS } from '@/app/lib/todayWeatherClient';
 import { createOpenMeteoSimulator } from '../utils/openMeteoSimulator';
 import { buildLargeTrip, buildTripWithMarkers, SyntheticTrip } from '../utils/weatherFanoutWorkload';
 import {
@@ -244,8 +246,11 @@ for (const strategy of selectedStrategies) {
             expect(result.allMarkersWeatherMs as number).toBeLessThanOrEqual(10_000);
           }
           if (scenario === 'storm') {
-            // The page degrades instead of hanging: one deadline-bounded batch plus one bounded retry.
-            expect(result.pageSettledMs).toBeLessThanOrEqual(60_000);
+            // The page degrades instead of hanging: a deadline-bounded first batch, pending retries
+            // inside the client's bounded window, and one last deadline-bounded retry.
+            expect(result.pageSettledMs).toBeLessThanOrEqual(
+              2 * WEATHER_BATCH_DEADLINE_MS + TODAY_WEATHER_PENDING_RETRY_WINDOW_MS
+            );
           }
         }, 120_000);
       }
