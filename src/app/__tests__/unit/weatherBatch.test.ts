@@ -256,3 +256,96 @@ describe('getTodayWeatherBatch deadline', () => {
     expect(Object.keys(result.results)).toEqual(['3.0000,3.0000']);
   });
 });
+
+describe('single-flight coalescing', () => {
+  function gateFetch(fetchMock: jest.Mock): () => void {
+    let release: () => void = () => {};
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const answer = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      await gate;
+      return answer!(input);
+    });
+    return release;
+  }
+
+  it('shares one upstream call between identical concurrent getWeatherForDate misses', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const release = gateFetch(fetchMock);
+    const first = weatherService.getWeatherForDate([12, 34], new Date());
+    const second = weatherService.getWeatherForDate([12, 34], new Date());
+    await new Promise(resolve => setTimeout(resolve, 20));
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(a).toEqual(b);
+  });
+
+  it('keeps each caller\'s locationId when joining another caller\'s fetch', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const release = gateFetch(fetchMock);
+    const base = { name: 'X', coordinates: [12, 34] as [number, number], date: new Date(), endDate: new Date() };
+    const first = weatherService.getWeatherForLocation({ ...base, id: 'first' } as never);
+    const second = weatherService.getWeatherForLocation({ ...base, id: 'second' } as never, { preferCache: true });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(a.locationId).toBe('first');
+    expect(b.locationId).toBe('second');
+    expect(b.dailyWeather).toEqual(a.dailyWeather);
+  });
+
+  it('lets getWeatherForDate join an in-flight batch for the same point', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const release = gateFetch(fetchMock);
+    const batch = weatherService.getTodayWeatherBatch([[21, 22], [23, 24]]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const single = weatherService.getWeatherForDate([23, 24], new Date());
+    await new Promise(resolve => setTimeout(resolve, 20));
+    release();
+    const [batchResult, singleResult] = await Promise.all([batch, single]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(singleResult).toEqual(batchResult.results['23.0000,24.0000']);
+  });
+
+  it('only fetches points not already in flight when batches overlap', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const release = gateFetch(fetchMock);
+    const first = weatherService.getTodayWeatherBatch([[31, 1], [32, 2]]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const second = weatherService.getTodayWeatherBatch([[32, 2], [33, 3]]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    const requested = fetchMock.mock.calls.map(call => urlCoordinates(String(call[0])).latitudes);
+    expect(requested).toEqual([['31', '32'], ['33']]);
+    expect(Object.keys(a.results)).toHaveLength(2);
+    expect(Object.keys(b.results).sort()).toEqual(['32.0000,2.0000', '33.0000,3.0000']);
+  });
+
+  it('does not reuse a failed batch result for a full single-location fetch', async () => {
+    const fetchMock = installOpenMeteoMock();
+    const answer = fetchMock.getMockImplementation();
+    let release: () => void = () => {};
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    fetchMock.mockImplementationOnce(async () => {
+      await gate;
+      return new Response('{}', { status: 500 });
+    });
+    fetchMock.mockImplementation(answer!);
+    const batch = weatherService.getTodayWeatherBatch([[41, 42]]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const single = weatherService.getWeatherForDate([41, 42], new Date());
+    await new Promise(resolve => setTimeout(resolve, 20));
+    release();
+    const [batchResult, singleResult] = await Promise.all([batch, single]);
+    expect(batchResult.unavailable).toEqual(['41.0000,42.0000']);
+    expect(singleResult.date).toBe(todayISO);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});

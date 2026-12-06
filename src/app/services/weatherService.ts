@@ -263,10 +263,31 @@ async function rateLimitedFetch(url: string): Promise<Response> {
   }
 }
 
+type InFlightFetch = {
+  promise: Promise<WeatherData[]>;
+  /** True when the promise already includes historical-average fallbacks (full getWeatherForLocation work). */
+  includesFallbacks: boolean;
+};
+
+/** Single-flight registry: cache key → in-flight upstream work, so identical concurrent misses share one fetch. */
+const inFlightFetches = new Map<string, InFlightFetch>();
+
+function trackInFlight(key: string, promise: Promise<WeatherData[]>, includesFallbacks: boolean): Promise<WeatherData[]> {
+  const entry: InFlightFetch = { promise, includesFallbacks };
+  inFlightFetches.set(key, entry);
+  promise
+    .finally(() => {
+      if (inFlightFetches.get(key) === entry) inFlightFetches.delete(key);
+    })
+    .catch(() => {});
+  return promise;
+}
+
 function resetRateLimitStateForTests(): void {
   lastRequestTime = 0;
   rateLimitBackoffUntil = 0;
   rateLimitQueue = Promise.resolve();
+  inFlightFetches.clear();
 }
 
 async function readCache(key: string): Promise<CacheEntry | null> {
@@ -948,6 +969,35 @@ class WeatherService {
       log('cache:skip', { key, reasons });
     }
 
+    let fetched: WeatherData[] | null = null;
+    const existing = inFlightFetches.get(key);
+    if (existing) {
+      log('singleflight:join', { key });
+      const joined = await existing.promise.catch((): WeatherData[] => []);
+      // A failed batch fetch did not try historical averages; do our own full fetch in that case.
+      if (joined.length > 0 || existing.includesFallbacks) {
+        fetched = joined;
+      }
+    }
+    if (fetched === null) {
+      fetched = await trackInFlight(key, this.fetchRangeWithFallbacks(location, startISO, endISO, key), true);
+    }
+
+    return {
+      locationId: location.id,
+      startDate: startISO,
+      endDate: endISO,
+      dailyWeather: fetched,
+      summary: summarize(fetched)
+    };
+  }
+
+  private async fetchRangeWithFallbacks(
+    location: Location,
+    startISO: string,
+    endISO: string,
+    key: string
+  ): Promise<WeatherData[]> {
     let fetched = await fetchOpenMeteoRangeSmart(location.coordinates, startISO, endISO);
     if (fetched.length === 0) {
       // fallback to historical averages for far-future planning
@@ -975,20 +1025,20 @@ class WeatherService {
       }
     }
 
-    const summary: WeatherSummary = {
-      locationId: location.id,
-      startDate: startISO,
-      endDate: endISO,
-      dailyWeather: fetched,
-      summary: summarize(fetched)
-    };
     if (fetched.length > 0) {
+      const summary: WeatherSummary = {
+        locationId: location.id,
+        startDate: startISO,
+        endDate: endISO,
+        dailyWeather: fetched,
+        summary: summarize(fetched)
+      };
       await writeCache(key, summary);
       log('cache:write', { key, count: fetched.length });
     } else {
       log('fetch:failed-no-data', { key });
     }
-    return summary;
+    return fetched;
   }
 
   async getWeatherForDate(coords: [number, number], date: Date): Promise<WeatherData> {
@@ -1083,18 +1133,44 @@ class WeatherService {
     if (misses.length === 0) return;
 
     if (isWithinForecastWindow(dayISO, now)) {
-      const chunks = chunkArray(misses, OPEN_METEO_MAX_LOCATIONS_PER_REQUEST);
-      await Promise.all(chunks.map(async chunk => {
-        const found = await fetchForecastDayChunk(chunk, dayISO);
-        for (const point of chunk) {
-          const row = found.get(point.key);
-          if (row) {
-            results[point.key] = row;
-          } else {
-            unavailable.add(point.key);
-          }
+      // Join identical in-flight work (another batch, the preloader or /api/weather/date) and
+      // register our own per-point promises synchronously so later callers can join us.
+      const settlePoint = (point: BatchPoint, rows: WeatherData[]): void => {
+        const row = rows.find(d => d.date === dayISO);
+        if (row) {
+          results[point.key] = row;
+        } else {
+          unavailable.add(point.key);
         }
-      }));
+      };
+      const waits: Array<Promise<void>> = [];
+      const toFetch: BatchPoint[] = [];
+      for (const point of misses) {
+        const existing = inFlightFetches.get(buildCacheKey(point.coords, dayISO, dayISO));
+        if (existing) {
+          waits.push(existing.promise.catch((): WeatherData[] => []).then(rows => settlePoint(point, rows)));
+        } else {
+          toFetch.push(point);
+        }
+      }
+      if (waits.length > 0) {
+        log('singleflight:batch-join', { dayISO, joined: waits.length });
+      }
+      for (const chunk of chunkArray(toFetch, OPEN_METEO_MAX_LOCATIONS_PER_REQUEST)) {
+        const chunkPromise = fetchForecastDayChunk(chunk, dayISO);
+        for (const point of chunk) {
+          const pointPromise = trackInFlight(
+            buildCacheKey(point.coords, dayISO, dayISO),
+            chunkPromise.then(found => {
+              const row = found.get(point.key);
+              return row ? [row] : [];
+            }),
+            false
+          );
+          waits.push(pointPromise.then(rows => settlePoint(point, rows)));
+        }
+      }
+      await Promise.all(waits);
       return;
     }
 
