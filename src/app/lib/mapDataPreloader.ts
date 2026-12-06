@@ -3,7 +3,7 @@ import 'server-only';
 import { formatISO, isAfter } from 'date-fns';
 import { Location } from '@/app/types';
 import { wikipediaService } from '@/app/services/wikipediaService';
-import { weatherService } from '@/app/services/weatherService';
+import { UpstreamQuotaExhaustedError, weatherService } from '@/app/services/weatherService';
 import { listAllTrips, loadUnifiedTripData } from '@/app/lib/unifiedDataService';
 import { generateWikipediaFilename } from '@/app/lib/wikipediaUtils';
 import { isValidWeatherPoint } from '@/app/lib/weatherPointKey';
@@ -170,6 +170,7 @@ export async function precalculateMapDynamicData(targets?: LocationEnrichmentTar
     }
   }
 
+  let weatherQuotaExhausted = false;
   for (const normalized of normalizedTargets) {
     const tasks: Array<Promise<unknown>> = [];
 
@@ -180,7 +181,7 @@ export async function precalculateMapDynamicData(targets?: LocationEnrichmentTar
     }
 
     const weatherKey = buildWeatherKey(normalized);
-    if (!weatherKeys.has(weatherKey)) {
+    if (!weatherQuotaExhausted && !weatherKeys.has(weatherKey)) {
       weatherKeys.add(weatherKey);
       tasks.push(weatherService.getWeatherForLocation(normalized, { preferCache: true, priority: 'background' }));
     }
@@ -190,6 +191,12 @@ export async function precalculateMapDynamicData(targets?: LocationEnrichmentTar
     const results = await Promise.allSettled(tasks);
     results.forEach(result => {
       if (result.status === 'rejected') {
+        if (result.reason instanceof UpstreamQuotaExhaustedError) {
+          // Out of upstream budget: stop weather warm-up for this run so interactive work keeps it.
+          if (!weatherQuotaExhausted) console.warn('[MapPrecalc] Weather upstream budget exhausted; skipping remaining weather warm-up');
+          weatherQuotaExhausted = true;
+          return;
+        }
         console.warn('[MapPrecalc] Failed to pre-calculate for location %s:', normalized.name, result.reason);
       }
     });

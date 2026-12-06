@@ -1118,6 +1118,21 @@ function isWithinForecastWindow(dayISO: string, now: Date): boolean {
   return dayISO >= firstISO && dayISO <= lastISO;
 }
 
+/**
+ * Historical averages for days past the forecast window are climatology: they do not get better
+ * by refetching, so warm-up callers may keep using them after their expiry. Returns the cached
+ * summary only when every row is such a row.
+ */
+async function readExpiredFarFutureClimatology(key: string, now: Date): Promise<WeatherSummary | null> {
+  const stale = await readCache(key, { includeExpired: true });
+  if (!stale || stale.summary.dailyWeather.length === 0) return null;
+  const todayISO = toISODate(now);
+  const allClimatology = stale.summary.dailyWeather.every(d =>
+    d.dataSource === 'historical-average' && d.date > todayISO && !isWithinForecastWindow(d.date, now)
+  );
+  return allClimatology ? stale.summary : null;
+}
+
 function buildSingleDaySummary(key: string, dayISO: string, row: WeatherData): WeatherSummary {
   return {
     locationId: key,
@@ -1238,6 +1253,14 @@ class WeatherService {
         };
       }
       log('cache:skip', { key, reasons });
+    }
+
+    if (preferCache) {
+      const climatology = await readExpiredFarFutureClimatology(key, now);
+      if (climatology) {
+        log('cache:prefer-climatology', { key, count: climatology.dailyWeather.length });
+        return { ...climatology, summary: summarize(climatology.dailyWeather) };
+      }
     }
 
     let fetched: WeatherData[];

@@ -296,3 +296,31 @@ describe('incomplete results are never cached', () => {
     expect(cacheFiles()).toEqual([]);
   });
 });
+
+describe('warm-up keeps far-future climatology', () => {
+  it('reuses expired historical averages beyond the forecast window with preferCache', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    const farStay = {
+      id: 'far-warm', name: 'Far', coordinates: [12, 22] as [number, number],
+      date: new Date('2027-08-01T12:00:00Z'), endDate: new Date('2027-08-03T12:00:00Z')
+    };
+    let first: Awaited<ReturnType<typeof weatherService.getWeatherForLocation>> | null = null;
+    void weatherService.getWeatherForLocation(farStay as never, { preferCache: true, priority: 'background' }).then(v => {
+      first = v;
+    });
+    await driveUntil(() => first !== null, 10 * 60_000, 'far warm');
+    expect(first!.dailyWeather.every(d => d.dataSource === 'historical-average')).toBe(true);
+
+    // Next day's preloader run: the rows have expired (12 h) but are still climatology.
+    jest.setSystemTime(Date.now() + 24 * 60 * 60_000);
+    const before = sim.mark();
+    let second: Awaited<ReturnType<typeof weatherService.getWeatherForLocation>> | null = null;
+    void weatherService.getWeatherForLocation(farStay as never, { preferCache: true, priority: 'background' }).then(v => {
+      second = v;
+    });
+    await driveUntil(() => second !== null, 10 * 60_000, 'far rewarm');
+    expect(sim.statsSince(before).httpRequests).toBe(0);
+    expect(second!.dailyWeather.map(d => d.date)).toEqual(first!.dailyWeather.map(d => d.date));
+  });
+});

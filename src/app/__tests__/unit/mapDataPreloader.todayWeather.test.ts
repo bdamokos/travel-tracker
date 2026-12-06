@@ -7,6 +7,7 @@ jest.mock('@/app/services/wikipediaService', () => ({
   wikipediaService: { getLocationData: jest.fn(async () => null) }
 }));
 jest.mock('@/app/services/weatherService', () => ({
+  UpstreamQuotaExhaustedError: jest.requireActual('@/app/services/weatherService').UpstreamQuotaExhaustedError,
   weatherService: {
     getTodayWeatherBatch: jest.fn(async () => ({ date: '', results: {}, pending: [], unavailable: [] })),
     getWeatherForLocation: jest.fn(async () => null)
@@ -18,7 +19,7 @@ jest.mock('@/app/lib/unifiedDataService', () => ({
 }));
 
 import { precalculateMapDynamicData } from '@/app/lib/mapDataPreloader';
-import { weatherService } from '@/app/services/weatherService';
+import { UpstreamQuotaExhaustedError, weatherService } from '@/app/services/weatherService';
 import { Location } from '@/app/types';
 
 function target(id: string, coordinates: [number, number]): { tripId: string; location: Location } {
@@ -48,5 +49,18 @@ describe('precalculateMapDynamicData today weather warm-up', () => {
     const batchMock = weatherService.getTodayWeatherBatch as jest.Mock;
     expect(batchMock).toHaveBeenCalledTimes(1);
     expect(batchMock.mock.calls[0][0]).toEqual([[47.5, 19.04], [-33.45, -70.66]]);
+  });
+
+  it('stops the stay warm-up loop once the upstream budget is exhausted', async () => {
+    const stayMock = weatherService.getWeatherForLocation as jest.Mock;
+    stayMock.mockReset();
+    stayMock.mockRejectedValueOnce(new UpstreamQuotaExhaustedError('day'));
+    stayMock.mockResolvedValue(null);
+    await precalculateMapDynamicData([
+      target('a', [1, 1]),
+      target('b', [2, 2]),
+      target('c', [3, 3])
+    ] as never);
+    expect(stayMock).toHaveBeenCalledTimes(1);
   });
 });
