@@ -81,6 +81,7 @@ describe('GET /api/weather/batch', () => {
     expect(passedPoints).toHaveLength(200);
     expect(passedPoints[1]).toEqual([1, 1]);
     expect(options.date).toBeInstanceOf(Date);
+    expect(options.deadlineMs).toBe(20_000);
   });
 
   it('marks partial responses as no-store', async () => {

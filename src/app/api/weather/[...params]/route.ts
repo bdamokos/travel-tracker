@@ -6,10 +6,26 @@ import {
   weatherService
 } from '@/app/services/weatherService';
 import { parseCoordinate } from '@/app/lib/coordinateValidation';
+import { withDeadline } from '@/app/lib/promiseDeadline';
+import { WEATHER_RETRY_AFTER_SECONDS, WEATHER_SINGLE_DEADLINE_MS } from '@/app/lib/weatherBatchParams';
 import { Location } from '@/app/types';
 
 function badRequest(error: string): NextResponse {
   return NextResponse.json({ success: false, error }, { status: 400 });
+}
+
+function stillWorking(): NextResponse {
+  // Upstream work continues in the background and fills the cache; the client can retry shortly.
+  return NextResponse.json(
+    { success: false, error: 'Weather data is still being fetched; retry shortly' },
+    {
+      status: 503,
+      headers: {
+        'Cache-Control': 'no-store',
+        'Retry-After': String(WEATHER_RETRY_AFTER_SECONDS)
+      }
+    }
+  );
 }
 
 function parseForecastDays(value: string | null): number | null {
@@ -54,7 +70,9 @@ export async function GET(
       if (!dateStr) return badRequest('date is required');
       const date = parseWeatherDateInput(dateStr);
       if (!date) return badRequest('date must use YYYY-MM-DD');
-      const weather = await weatherService.getWeatherForDate([lat, lon], date);
+      const outcome = await withDeadline(weatherService.getWeatherForDate([lat, lon], date), WEATHER_SINGLE_DEADLINE_MS);
+      if (outcome.status === 'timeout') return stillWorking();
+      const weather = outcome.value;
       return NextResponse.json(
         { success: true, data: { dailyWeather: [weather] } },
         {
@@ -102,7 +120,9 @@ export async function GET(
       date: startDate,
       endDate: end ? endDate : undefined
     } as Location;
-    const summary = await weatherService.getWeatherForLocation(location);
+    const outcome = await withDeadline(weatherService.getWeatherForLocation(location), WEATHER_SINGLE_DEADLINE_MS);
+    if (outcome.status === 'timeout') return stillWorking();
+    const summary = outcome.value;
     console.log('[WeatherAPI] result', { count: summary.dailyWeather.length });
     return NextResponse.json(
       { success: true, data: summary },

@@ -209,3 +209,50 @@ describe('getTodayWeatherBatch', () => {
     await expect(weatherService.getTodayWeatherBatch([[91, 0]])).rejects.toThrow('Invalid coordinates');
   });
 });
+
+describe('getTodayWeatherBatch deadline', () => {
+  it('returns ready points and marks the rest pending, then finishes filling the cache in the background', async () => {
+    let releaseUpstream: () => void = () => {};
+    const upstreamGate = new Promise<void>(resolve => {
+      releaseUpstream = resolve;
+    });
+    const fetchMock = installOpenMeteoMock();
+    const answer = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      await upstreamGate;
+      return answer!(input);
+    });
+
+    // Warm one point first so the deadline response contains a cache hit.
+    fetchMock.mockImplementationOnce(answer!);
+    await weatherService.getTodayWeatherBatch([[7, 7]]);
+    weatherServiceTestUtils.resetRateLimitStateForTests();
+
+    const result = await weatherService.getTodayWeatherBatch([[7, 7], [8, 8], [9, 9]], { deadlineMs: 50 });
+    expect(Object.keys(result.results)).toEqual(['7.0000,7.0000']);
+    expect(result.pending).toEqual(['8.0000,8.0000', '9.0000,9.0000']);
+    expect(result.unavailable).toEqual([]);
+
+    releaseUpstream();
+    const cacheFile = path.join(tempDir, 'weather', `9.0000_9.0000_${todayISO}_${todayISO}.json`);
+    for (let i = 0; i < 50 && !fs.existsSync(cacheFile); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    expect(fs.existsSync(cacheFile)).toBe(true);
+
+    fetchMock.mockClear();
+    const later = await weatherService.getTodayWeatherBatch([[7, 7], [8, 8], [9, 9]], { deadlineMs: 50 });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(later.pending).toEqual([]);
+    expect(Object.keys(later.results)).toHaveLength(3);
+  });
+
+  it('returns complete results without waiting for the deadline when work finishes first', async () => {
+    installOpenMeteoMock();
+    const started = Date.now();
+    const result = await weatherService.getTodayWeatherBatch([[3, 3]], { deadlineMs: 10_000 });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(result.pending).toEqual([]);
+    expect(Object.keys(result.results)).toEqual(['3.0000,3.0000']);
+  });
+});

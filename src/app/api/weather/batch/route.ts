@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { parseWeatherDateInput, weatherService } from '@/app/services/weatherService';
-import { parseWeatherBatchPoints } from '@/app/lib/weatherBatchParams';
+import { WEATHER_BATCH_DEADLINE_MS, parseWeatherBatchPoints } from '@/app/lib/weatherBatchParams';
 
 const COMPLETE_CACHE_CONTROL = 'public, max-age=0, s-maxage=1800, stale-while-revalidate=3600';
 const PARTIAL_CACHE_CONTROL = 'no-store';
@@ -20,7 +20,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const parsed = parseWeatherBatchPoints(sp.get('points'));
     if ('error' in parsed) return badRequest(parsed.error);
 
-    const batch = await weatherService.getTodayWeatherBatch(parsed.points, { date });
+    const batch = await weatherService.getTodayWeatherBatch(parsed.points, { date, deadlineMs: WEATHER_BATCH_DEADLINE_MS });
     const complete = batch.pending.length === 0 && batch.unavailable.length === 0;
     console.log('[WeatherAPI] batch', {
       date: batch.date,

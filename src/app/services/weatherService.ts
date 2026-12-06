@@ -5,6 +5,7 @@ import { Location } from '@/app/types';
 import { WeatherData, WeatherSummary } from '@/app/types/weather';
 import { getDataDir } from '@/app/lib/dataDirectory';
 import { roundWeatherCoordinate, toWeatherPointKey } from '@/app/lib/weatherPointKey';
+import { withDeadline } from '@/app/lib/promiseDeadline';
 
 type CacheSources = {
   hasHistoricalAverage: boolean;
@@ -827,6 +828,11 @@ export type WeatherBatchResult = {
 
 export type WeatherBatchOptions = {
   date?: Date;
+  /**
+   * Answer after this many milliseconds with whatever is ready; unfinished points are reported as
+   * `pending` while their upstream work continues in the background and fills the cache.
+   */
+  deadlineMs?: number;
 };
 
 type BatchPoint = { key: string; coords: [number, number] };
@@ -1034,10 +1040,35 @@ class WeatherService {
       }
     }
     const ordered: BatchPoint[] = Array.from(unique, ([key, coords]) => ({ key, coords }));
-    const now = new Date();
     const results: Record<string, WeatherData> = {};
-    const unavailable: string[] = [];
+    const unavailable = new Set<string>();
 
+    const work = this.fillTodayWeatherBatch(ordered, dayISO, results, unavailable);
+    if (options.deadlineMs != null) {
+      const outcome = await withDeadline(work, options.deadlineMs);
+      if (outcome.status === 'timeout') {
+        log('batch:deadline', { dayISO, deadlineMs: options.deadlineMs, ready: Object.keys(results).length, points: ordered.length });
+      }
+    } else {
+      await work;
+    }
+
+    // Snapshot: the background work may keep mutating `results`/`unavailable` after a timeout.
+    const snapshotResults: Record<string, WeatherData> = { ...results };
+    const snapshotUnavailable = ordered.map(p => p.key).filter(key => unavailable.has(key) && !snapshotResults[key]);
+    const pending = ordered
+      .map(p => p.key)
+      .filter(key => !snapshotResults[key] && !unavailable.has(key));
+    return { date: dayISO, results: snapshotResults, pending, unavailable: snapshotUnavailable };
+  }
+
+  private async fillTodayWeatherBatch(
+    ordered: BatchPoint[],
+    dayISO: string,
+    results: Record<string, WeatherData>,
+    unavailable: Set<string>
+  ): Promise<void> {
+    const now = new Date();
     const cachedRows = await Promise.all(ordered.map(point => readFreshSingleDay(point.coords, dayISO, now)));
     const misses: BatchPoint[] = [];
     ordered.forEach((point, idx) => {
@@ -1049,37 +1080,31 @@ class WeatherService {
       }
     });
     log('batch:start', { dayISO, points: ordered.length, hits: ordered.length - misses.length, misses: misses.length });
+    if (misses.length === 0) return;
 
-    if (misses.length > 0) {
-      if (isWithinForecastWindow(dayISO, now)) {
-        const chunks = chunkArray(misses, OPEN_METEO_MAX_LOCATIONS_PER_REQUEST);
-        const chunkResults = await Promise.all(chunks.map(chunk => fetchForecastDayChunk(chunk, dayISO)));
-        const merged = new Map<string, WeatherData>();
-        chunkResults.forEach(map => map.forEach((row, key) => merged.set(key, row)));
-        for (const point of misses) {
-          const row = merged.get(point.key);
+    if (isWithinForecastWindow(dayISO, now)) {
+      const chunks = chunkArray(misses, OPEN_METEO_MAX_LOCATIONS_PER_REQUEST);
+      await Promise.all(chunks.map(async chunk => {
+        const found = await fetchForecastDayChunk(chunk, dayISO);
+        for (const point of chunk) {
+          const row = found.get(point.key);
           if (row) {
             results[point.key] = row;
           } else {
-            unavailable.push(point.key);
+            unavailable.add(point.key);
           }
         }
-      } else {
-        const settled = await Promise.allSettled(
-          misses.map(point => this.getWeatherForDate(point.coords, parseISO(dayISO)))
-        );
-        settled.forEach((outcome, idx) => {
-          const key = misses[idx].key;
-          if (outcome.status === 'fulfilled') {
-            results[key] = outcome.value;
-          } else {
-            unavailable.push(key);
-          }
-        });
-      }
+      }));
+      return;
     }
 
-    return { date: dayISO, results, pending: [], unavailable };
+    await Promise.all(misses.map(async point => {
+      try {
+        results[point.key] = await this.getWeatherForDate(point.coords, parseISO(dayISO));
+      } catch {
+        unavailable.add(point.key);
+      }
+    }));
   }
 
   async getWeatherForecast(coords: [number, number], days: number): Promise<WeatherData[]> {

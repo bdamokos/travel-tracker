@@ -1,6 +1,11 @@
 import { MAX_COORDINATE_LENGTH, parseCoordinate } from '@/app/lib/coordinateValidation';
 
 export const MAX_WEATHER_BATCH_POINTS = 200;
+/** Batch responses return partial results (with `pending`) after this budget; well under Cloudflare's 100 s. */
+export const WEATHER_BATCH_DEADLINE_MS = 20_000;
+/** Single-location weather routes answer 503 + Retry-After after this budget instead of hanging. */
+export const WEATHER_SINGLE_DEADLINE_MS = 25_000;
+export const WEATHER_RETRY_AFTER_SECONDS = 10;
 const MAX_POINTS_PARAM_LENGTH = MAX_WEATHER_BATCH_POINTS * (MAX_COORDINATE_LENGTH * 2 + 2);
 
 export type ParsedWeatherBatchPoints = { points: Array<[number, number]> } | { error: string };
