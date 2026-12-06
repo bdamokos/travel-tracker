@@ -6,6 +6,7 @@
  * WEATHER_BENCH_ENFORCE=1  → also assert the GOAL.md targets (baseline is expected to fail).
  * WEATHER_BENCH_STRATEGY=<name> → measure a different registered client strategy.
  * WEATHER_BENCH_OUT=<file> → write all scenario results as JSON.
+ * WEATHER_BENCH_NOW=<ISO timestamp> → virtual start time (default 2026-12-06T11:00Z); self-checks assume the default.
  */
 import fs from 'fs';
 import { afterAll, afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
@@ -42,7 +43,8 @@ jest.mock(
 );
 
 // 12:00 local in Brussels, mid-day UTC: browser (UTC) and server (local) agree on "today".
-const NOW_MS = Date.parse('2026-12-06T11:00:00.000Z');
+// WEATHER_BENCH_NOW=<ISO> overrides it (e.g. near midnight to probe the UTC/server-local date split).
+const NOW_MS = Date.parse(process.env.WEATHER_BENCH_NOW ?? '2026-12-06T11:00:00.000Z');
 
 /** Client strategies the benchmark can measure; the fix registers its own here. */
 const STRATEGIES: Record<string, WeatherClientStrategy> = {

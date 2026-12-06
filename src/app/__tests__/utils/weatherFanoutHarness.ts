@@ -234,7 +234,32 @@ export type ScenarioResult = {
   maxWeightedInAnyWindow: number;
   /** Upstream requests (from page load on) whose exact URL had already been answered 200 earlier: missing coalescing/caching. */
   duplicateUpstreamRequests: number;
+  /** Upstream HTTP requests from page load on, by kind (see `classifyUpstreamRequest`). */
+  upstreamByKind: Record<string, number>;
 };
+
+/**
+ * forecast-single / forecast-multi: forecast host, one or several locations.
+ * archive-recent: historical host for dates within ~300 days (past stays, recent days).
+ * archive-prior-years: historical host for older dates (historical-average fallbacks).
+ */
+export function classifyUpstreamRequest(url: string, nowMs: number): string {
+  const parsed = new URL(url);
+  if (parsed.hostname === 'api.open-meteo.com') {
+    return (parsed.searchParams.get('latitude') ?? '').includes(',') ? 'forecast-multi' : 'forecast-single';
+  }
+  const start = Date.parse(`${parsed.searchParams.get('start_date')}T00:00:00Z`);
+  return Number.isFinite(start) && nowMs - start > 300 * 24 * 60 * 60 * 1000 ? 'archive-prior-years' : 'archive-recent';
+}
+
+function countByKind(sim: OpenMeteoSimulator, sinceIndex: number, nowMs: number): Record<string, number> {
+  const counts: Record<string, number> = {};
+  sim.requests.slice(sinceIndex).forEach(record => {
+    const kind = `${classifyUpstreamRequest(record.url, nowMs)}${record.status === 429 ? ':429' : ''}`;
+    counts[kind] = (counts[kind] ?? 0) + 1;
+  });
+  return counts;
+}
 
 export type ScenarioOptions = {
   strategy: WeatherClientStrategy;
@@ -420,7 +445,8 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
       upstreamTotal: sim.statsSince(mark),
       drainMs,
       maxWeightedInAnyWindow: maxWeightedInWindow(sim),
-      duplicateUpstreamRequests: countDuplicateRequests(sim, mark)
+      duplicateUpstreamRequests: countDuplicateRequests(sim, mark),
+      upstreamByKind: countByKind(sim, mark, nowMs)
     };
   } finally {
     sim.restore();
