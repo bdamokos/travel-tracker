@@ -154,6 +154,8 @@ As you go, document new learnings, discoveries, important structural decisions i
 
 - Next.js 16.4.1 raises the optional Sharp dependency floor to `^0.35.5`. Verify the effective lockfile/platform package separately from Next's version; image optimization is reachable directly through `/_next/image` even without `next/image` imports.
 
+- `zod` is pinned in both `dependencies` and `overrides` in `package.json`; bump the two together. The GitHub `Validate tests` workflow is disabled (checked 2026-12-06), so PR CI only builds: run lint, unit and integration tests separately for dependency updates.
+
 - Next.js 16.3.3 requires regenerating `bun.lock`, including its Next/SWC and Sharp dependencies. Active build CI uses `bun install --frozen-lockfile` to detect manifest-only Dependabot updates. Docker uses Bun 1.3.14 for installation and serving, with Node installed only in the builder stage because Bun-native Next.js 16.3.3 builds crash on Alpine (Bun 1.3.4 during page collection; 1.3.14 on build exit).
 
 - Added `distanceOverride` on travel route segments to support manual distance overrides in admin route editors and distance summaries.
