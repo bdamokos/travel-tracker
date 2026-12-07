@@ -3,9 +3,10 @@ import 'server-only';
 import { formatISO, isAfter } from 'date-fns';
 import { Location } from '@/app/types';
 import { wikipediaService } from '@/app/services/wikipediaService';
-import { weatherService } from '@/app/services/weatherService';
+import { UpstreamQuotaExhaustedError, weatherService } from '@/app/services/weatherService';
 import { listAllTrips, loadUnifiedTripData } from '@/app/lib/unifiedDataService';
 import { generateWikipediaFilename } from '@/app/lib/wikipediaUtils';
+import { isValidWeatherPoint } from '@/app/lib/weatherPointKey';
 
 type NormalizedLocation = Location & {
   date: Date;
@@ -133,48 +134,82 @@ export async function precalculateMapDynamicData(targets?: LocationEnrichmentTar
   const resolvedTargets = targets ?? await gatherMapLocationTargets();
   if (!resolvedTargets.length) return;
 
-  const wikipediaKeys = new Set<string>();
-  const weatherKeys = new Set<string>();
-  const todayWeatherKeys = new Set<string>();
   const todayISO = new Date().toISOString().slice(0, 10);
   const todayDate = new Date(`${todayISO}T00:00:00.000Z`);
 
   console.log('[MapPrecalc] Pre-calculating dynamic map data for %d location stays', resolvedTargets.length);
 
-  for (const target of resolvedTargets) {
-    const normalized = isNormalizedLocation(target.location)
+  const normalizedTargets = resolvedTargets
+    .map(target => (isNormalizedLocation(target.location)
       ? target.location
-      : normalizeLocationForEnrichment(target.location);
-    if (!normalized) continue;
+      : normalizeLocationForEnrichment(target.location)))
+    .filter((location): location is NormalizedLocation => location !== null);
 
-    const tasks: Array<Promise<unknown>> = [];
+  // Wikipedia and weather warm up independently: weather waits on Open-Meteo pacing (backoff, minute
+  // budget), which must not hold up article refreshes that visitors read from cache only.
+  await Promise.all([
+    warmWikipedia(normalizedTargets),
+    warmTodayWeather(normalizedTargets, todayISO, todayDate)
+      .then(() => warmStayWeather(normalizedTargets))
+  ]);
+}
 
+async function warmWikipedia(targets: NormalizedLocation[]): Promise<void> {
+  const seen = new Set<string>();
+  for (const normalized of targets) {
     const wikiKey = generateWikipediaFilename(normalized.name, normalized.coordinates);
-    if (!wikipediaKeys.has(wikiKey)) {
-      wikipediaKeys.add(wikiKey);
-      tasks.push(wikipediaService.getLocationData(normalized));
+    if (seen.has(wikiKey)) continue;
+    seen.add(wikiKey);
+    try {
+      await wikipediaService.getLocationData(normalized);
+    } catch (error) {
+      console.warn('[MapPrecalc] Failed to pre-calculate Wikipedia for location %s:', normalized.name, error);
     }
+  }
+}
 
-    const weatherKey = buildWeatherKey(normalized);
-    if (!weatherKeys.has(weatherKey)) {
-      weatherKeys.add(weatherKey);
-      tasks.push(weatherService.getWeatherForLocation(normalized, { preferCache: true }));
-    }
-
-    const todayWeatherKey = buildTodayWeatherKey(normalized.coordinates, todayISO);
-    if (!todayWeatherKeys.has(todayWeatherKey)) {
-      todayWeatherKeys.add(todayWeatherKey);
-      tasks.push(weatherService.getWeatherForDate(normalized.coordinates, todayDate));
-    }
-
-    if (!tasks.length) continue;
-
-    const results = await Promise.allSettled(tasks);
-    results.forEach(result => {
-      if (result.status === 'rejected') {
-        console.warn('[MapPrecalc] Failed to pre-calculate for location %s:', normalized.name, result.reason);
-      }
+/**
+ * Warms today's popup weather for every unique coordinate in one batched call, before the per-stay
+ * ranges. All weather warm-up runs at background priority so user requests overtake it upstream.
+ */
+async function warmTodayWeather(targets: NormalizedLocation[], todayISO: string, todayDate: Date): Promise<void> {
+  const todayPoints = new Map<string, [number, number]>();
+  for (const location of targets) {
+    // One out-of-range stored coordinate must not fail the whole batched warm-up.
+    if (!isValidWeatherPoint(location.coordinates)) continue;
+    const key = buildTodayWeatherKey(location.coordinates, todayISO);
+    if (!todayPoints.has(key)) todayPoints.set(key, location.coordinates);
+  }
+  if (todayPoints.size === 0) return;
+  try {
+    const batch = await weatherService.getTodayWeatherBatch(Array.from(todayPoints.values()), {
+      date: todayDate,
+      priority: 'background'
     });
+    if (batch.unavailable.length > 0) {
+      console.warn('[MapPrecalc] Today weather unavailable for %d of %d coordinates', batch.unavailable.length, todayPoints.size);
+    }
+  } catch (error) {
+    console.warn('[MapPrecalc] Failed to pre-calculate today weather:', error);
+  }
+}
+
+async function warmStayWeather(targets: NormalizedLocation[]): Promise<void> {
+  const seen = new Set<string>();
+  for (const normalized of targets) {
+    const weatherKey = buildWeatherKey(normalized);
+    if (seen.has(weatherKey)) continue;
+    seen.add(weatherKey);
+    try {
+      await weatherService.getWeatherForLocation(normalized, { preferCache: true, priority: 'background' });
+    } catch (error) {
+      if (error instanceof UpstreamQuotaExhaustedError) {
+        // Out of upstream budget: stop weather warm-up for this run so interactive work keeps it.
+        console.warn('[MapPrecalc] Weather upstream budget exhausted; skipping remaining weather warm-up');
+        return;
+      }
+      console.warn('[MapPrecalc] Failed to pre-calculate weather for location %s:', normalized.name, error);
+    }
   }
 }
 

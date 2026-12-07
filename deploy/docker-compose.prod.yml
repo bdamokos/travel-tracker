@@ -11,6 +11,8 @@ services:
     environment:
       - NODE_ENV=production
       - NEXT_PUBLIC_APP_MODE=admin
+      # Only the embed service warms the shared weather cache: both containers share one public IP.
+      - DISABLE_MAP_PREFETCH=true
       - NEXT_PUBLIC_ADMIN_DOMAIN=${ADMIN_DOMAIN}
       - NEXT_PUBLIC_EMBED_DOMAIN=${EMBED_DOMAIN}
       - ADMIN_DOMAIN=${ADMIN_DOMAIN}

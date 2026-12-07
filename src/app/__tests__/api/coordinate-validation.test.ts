@@ -14,6 +14,7 @@ jest.mock('@/app/services/weatherService', () => ({
   weatherService: {
     getWeatherForLocation: jest.fn(),
     getWeatherForDate: jest.fn(),
+    getWeatherForDateWithFreshness: jest.fn(),
     getWeatherForecast: jest.fn(),
   },
 }));
@@ -39,7 +40,7 @@ describe('coordinate API boundaries', () => {
     jest.clearAllMocks();
     isAdminDomain.mockResolvedValue(false);
     weatherService.getWeatherForLocation.mockResolvedValue({ dailyWeather: [] });
-    weatherService.getWeatherForDate.mockResolvedValue({});
+    weatherService.getWeatherForDateWithFreshness.mockResolvedValue({ weather: {}, servedStale: false });
     weatherService.getWeatherForecast.mockResolvedValue([]);
     wikipediaService.getCachedData.mockResolvedValue({ title: 'Paris' });
     wikipediaService.getLocationData.mockResolvedValue({ title: 'Paris' });
@@ -105,7 +106,7 @@ describe('coordinate API boundaries', () => {
       expect(response.status).toBe(200);
     }
     expect(weatherService.getWeatherForLocation).toHaveBeenCalledWith(expect.objectContaining({ coordinates: [48, -0.5] }));
-    expect(weatherService.getWeatherForDate).toHaveBeenCalledWith([48, -0.5], expect.any(Date));
+    expect(weatherService.getWeatherForDateWithFreshness).toHaveBeenCalledWith([48, -0.5], expect.any(Date));
     expect(weatherService.getWeatherForecast).toHaveBeenCalledWith([48, -0.5], 1);
     const response = await getWikipedia(queryRequest('wikipedia/Paris', '+48.', '-.5'), wikipediaParams());
     expect(response.status).toBe(200);

@@ -54,7 +54,7 @@ export default function WeatherSummary({ summary }: Props) {
           <WeatherIcon
             icon={headerDay.conditions.icon}
             temperature={headerDay.temperature.average}
-            label={`Today · ${todayISO} · ${headerDay.conditions.description}`}
+            label={`${headerDay.date === todayISO ? `Today · ${todayISO}` : headerDay.date} · ${headerDay.conditions.description}`}
             size="md"
           />
         )}

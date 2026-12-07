@@ -22,6 +22,8 @@ export interface WeatherSummary {
   endDate: string;   // ISO date
   dailyWeather: WeatherData[];
   summary: { averageTemp: number | null; totalPrecipitation: number | null; predominantCondition: string };
+  /** Expired cached rows served because a fresh fetch was refused; must not be public-cached. */
+  servedStale?: boolean;
 }
 
 export interface WeatherAPIResponse {

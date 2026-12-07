@@ -15,7 +15,8 @@ jest.mock('@/app/services/wikipediaService', () => ({
 jest.mock('@/app/services/weatherService', () => ({
   weatherService: {
     getWeatherForLocation: jest.fn(),
-    getWeatherForDate: jest.fn()
+    getWeatherForDate: jest.fn(),
+    getTodayWeatherBatch: jest.fn()
   }
 }));
 
@@ -48,11 +49,13 @@ describe('mapDataPreloader', () => {
   const mockWikipedia = wikipediaService.getLocationData as jest.MockedFunction<typeof wikipediaService.getLocationData>;
   const mockWeather = weatherService.getWeatherForLocation as jest.MockedFunction<typeof weatherService.getWeatherForLocation>;
   const mockWeatherForDate = weatherService.getWeatherForDate as jest.MockedFunction<typeof weatherService.getWeatherForDate>;
+  const mockTodayBatch = weatherService.getTodayWeatherBatch as jest.MockedFunction<typeof weatherService.getTodayWeatherBatch>;
 
   beforeEach(() => {
     jest.clearAllMocks();
     mockWikipedia.mockResolvedValue(null);
     mockWeather.mockResolvedValue(makeWeatherSummary());
+    mockTodayBatch.mockResolvedValue({ date: '2026-02-17', results: {}, pending: [], unavailable: [] });
     mockWeatherForDate.mockResolvedValue({
       id: 'weather-1',
       date: '2026-02-17',
@@ -94,8 +97,10 @@ describe('mapDataPreloader', () => {
 
     expect(mockWikipedia).toHaveBeenCalledTimes(1);
     expect(mockWeather).toHaveBeenCalledTimes(1);
-    expect(mockWeather).toHaveBeenCalledWith(expect.objectContaining({ id: 'loc-1' }), { preferCache: true });
-    expect(mockWeatherForDate).toHaveBeenCalledTimes(1);
+    expect(mockWeather).toHaveBeenCalledWith(expect.objectContaining({ id: 'loc-1' }), { preferCache: true, priority: 'background' });
+    expect(mockWeatherForDate).not.toHaveBeenCalled();
+    expect(mockTodayBatch).toHaveBeenCalledTimes(1);
+    expect(mockTodayBatch).toHaveBeenCalledWith([[47.4979, 19.0402]], expect.objectContaining({ priority: 'background' }));
   });
 
   it('deduplicates repeated locations for warm-up keys', async () => {
@@ -121,9 +126,42 @@ describe('mapDataPreloader', () => {
     expect(mockWikipedia).toHaveBeenCalledTimes(1);
     // Weather is keyed by name+coordinates+date range; repeated same range dedupes, different stay dates warm separately.
     expect(mockWeather).toHaveBeenCalledTimes(2);
-    expect(mockWeather).toHaveBeenNthCalledWith(1, expect.objectContaining({ id: 'loc-a' }), { preferCache: true });
-    expect(mockWeather).toHaveBeenNthCalledWith(2, expect.objectContaining({ id: 'loc-c' }), { preferCache: true });
-    // Daily popup warm-up is keyed by coordinates + today date and dedupes across stays.
-    expect(mockWeatherForDate).toHaveBeenCalledTimes(1);
+    expect(mockWeather).toHaveBeenNthCalledWith(1, expect.objectContaining({ id: 'loc-a' }), { preferCache: true, priority: 'background' });
+    expect(mockWeather).toHaveBeenNthCalledWith(2, expect.objectContaining({ id: 'loc-c' }), { preferCache: true, priority: 'background' });
+    // Daily popup warm-up is one batched call keyed by coordinates, deduped across stays.
+    expect(mockWeatherForDate).not.toHaveBeenCalled();
+    expect(mockTodayBatch).toHaveBeenCalledTimes(1);
+    expect(mockTodayBatch.mock.calls[0][0]).toEqual([[47.4979, 19.0402]]);
+  });
+
+  it('warms today weather in one background batch before the per-stay range warm-up', async () => {
+    const order: string[] = [];
+    mockTodayBatch.mockImplementation(async () => {
+      order.push('batch');
+      return { date: '2026-02-17', results: {}, pending: [], unavailable: [] };
+    });
+    mockWeather.mockImplementation(async () => {
+      order.push('range');
+      return makeWeatherSummary();
+    });
+
+    await precalculateMapDynamicData([
+      { tripId: 'trip-1', location: makeLocation({ id: 'a' }) },
+      { tripId: 'trip-1', location: makeLocation({ id: 'b', name: 'Vienna', coordinates: [48.2082, 16.3738] }) }
+    ]);
+
+    expect(order[0]).toBe('batch');
+    expect(mockTodayBatch).toHaveBeenCalledTimes(1);
+    expect(mockTodayBatch.mock.calls[0][0]).toEqual([[47.4979, 19.0402], [48.2082, 16.3738]]);
+    expect(mockWeather).toHaveBeenCalledTimes(2);
+  });
+
+  it('continues range warm-up when the today batch fails', async () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    mockTodayBatch.mockRejectedValue(new Error('upstream down'));
+    await precalculateMapDynamicData([{ tripId: 'trip-1', location: makeLocation() }]);
+    expect(mockWeather).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
   });
 });
