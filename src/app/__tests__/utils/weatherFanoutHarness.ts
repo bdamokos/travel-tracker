@@ -201,6 +201,8 @@ export type ScenarioResult = {
   /** Virtual ms from page load until server-side work (handlers, preloader, abandoned upstream fetches) drained. */
   drainMs: number;
   maxWeightedInAnyWindow: number;
+  /** Largest `locations` count carried by any single upstream request. */
+  maxLocationsPerRequest: number;
   /** Upstream requests (from page load on) whose exact URL had already been answered 200 earlier: missing coalescing/caching. */
   duplicateUpstreamRequests: number;
   /** Upstream HTTP requests from page load on, by kind (see `classifyUpstreamRequest`). */
@@ -414,6 +416,7 @@ export async function runScenario(options: ScenarioOptions): Promise<ScenarioRes
       upstreamTotal: sim.statsSince(mark),
       drainMs,
       maxWeightedInAnyWindow: maxWeightedInWindow(sim),
+      maxLocationsPerRequest: sim.requests.reduce((max, r) => Math.max(max, r.locations), 0),
       duplicateUpstreamRequests: countDuplicateRequests(sim, mark),
       upstreamByKind: countByKind(sim, mark, nowMs)
     };

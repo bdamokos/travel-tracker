@@ -217,7 +217,7 @@ for (const strategy of selectedStrategies) {
           // request carries more than 50 locations.
           expect(result.markers).toBe(markers);
           expect(result.pageSettledMs).toBeLessThanOrEqual(CLOUDFLARE_ORIGIN_TIMEOUT_MS * 2);
-          expect(result.upstreamTotal.weightedCalls).toBeLessThanOrEqual(result.upstreamTotal.httpRequests * 50);
+          expect(result.maxLocationsPerRequest).toBeLessThanOrEqual(50);
           expect(result.maxWeightedInAnyWindow).toBeLessThanOrEqual(600);
 
           if (!enforceTargets) return;
