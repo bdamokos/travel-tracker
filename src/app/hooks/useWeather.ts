@@ -10,7 +10,8 @@ const DEFAULT_RETRY_AFTER_MS = 10_000;
 const MIN_RETRY_AFTER_MS = 1_000;
 const MAX_RETRY_AFTER_MS = 30_000;
 
-function retryDelayMs(response: Response): number {
+/** The server's requested wait, or null when it is longer than a popup should keep loading. */
+function retryDelayMs(response: Response): number | null {
   const raw = response.headers.get('retry-after');
   let ms = DEFAULT_RETRY_AFTER_MS;
   if (raw) {
@@ -22,7 +23,8 @@ function retryDelayMs(response: Response): number {
       if (Number.isFinite(at)) ms = at - Date.now();
     }
   }
-  return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, ms));
+  if (ms > MAX_RETRY_AFTER_MS) return null;
+  return Math.max(MIN_RETRY_AFTER_MS, ms);
 }
 
 function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
@@ -93,8 +95,11 @@ export function useWeather(location: Location | null): UseWeatherResult {
     try {
       let res = await fetch(url, { signal: controller.signal, cache: 'no-store' });
       // 503 means the server is still fetching: wait as asked (bounded) and retry the same range.
+      // A long Retry-After (spent upstream allowance) ends retries: the popup shows weather as unavailable.
       for (let attempt = 0; res.status === 503 && attempt < WEATHER_UNAVAILABLE_MAX_RETRIES; attempt++) {
-        await abortableDelay(retryDelayMs(res), controller.signal);
+        const delayMs = retryDelayMs(res);
+        if (delayMs === null) break;
+        await abortableDelay(delayMs, controller.signal);
         res = await fetch(url, { signal: controller.signal, cache: 'no-store' });
       }
       const json: WeatherAPIResponse = await res.json();
@@ -154,9 +159,14 @@ export function useWeather(location: Location | null): UseWeatherResult {
   }, [url]);
 
   useEffect(() => {
+    // A start queued before unmount (or before the URL changed) must not run afterwards.
+    let cancelled = false;
     queueMicrotask(() => {
-      void fetchWeather();
+      if (!cancelled) void fetchWeather();
     });
+    return () => {
+      cancelled = true;
+    };
   }, [fetchWeather]);
 
   return { data, loading, error, refetch: fetchWeather };

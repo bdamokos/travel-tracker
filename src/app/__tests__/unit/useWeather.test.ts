@@ -89,6 +89,37 @@ describe('useWeather', () => {
     expect(result.current.loading).toBe(false);
   });
 
+  it('stops retrying and reports unavailable when the server asks to wait longer than a popup should', async () => {
+    const quotaSpent = (): FakeResponse =>
+      response(503, { success: false, error: 'Weather is temporarily unavailable' }, { 'Retry-After': '300' });
+    const fetchMock = jest.fn(async () => quotaSpent());
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const { result } = renderHook(() => useWeather(location));
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(100);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.current.loading).toBe(false);
+    expect(result.current.error).toBe('Weather is temporarily unavailable');
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(120_000);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('never starts a request queued before an immediate unmount', async () => {
+    const fetchMock = jest.fn(async () => stillWorking());
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const { unmount } = renderHook(() => useWeather(location));
+    unmount();
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(60_000);
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('stops retrying when unmounted during the Retry-After wait', async () => {
     const fetchMock = jest.fn(async () => stillWorking());
     global.fetch = fetchMock as unknown as typeof fetch;
