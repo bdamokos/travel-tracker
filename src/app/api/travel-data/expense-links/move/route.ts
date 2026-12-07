@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { loadUnifiedTripData, saveUnifiedTripData } from '@/app/lib/unifiedDataService';
-import { isAdminDomain } from '@/app/lib/server-domains';
+import { requireAdminDomain } from '@/app/lib/adminRouteGuard';
 
 interface MoveExpenseRequest {
   tripId: string;
@@ -33,17 +33,6 @@ interface TripData {
   };
 }
 
-const requireAdminDomain = async (): Promise<NextResponse<{ error: string }> | null> => {
-  const isAdmin = await isAdminDomain();
-  if (isAdmin) {
-    return null;
-  }
-
-  return NextResponse.json(
-    { error: 'Forbidden - admin domain required' },
-    { status: 403 }
-  );
-};
 
 const findRouteItem = (tripData: TripData, travelItemId: string) => {
   if (!tripData.travelData?.routes) return null;
@@ -137,7 +126,7 @@ function addLinkToTravelItem(travelItem: { costTrackingLinks?: Array<{ expenseId
 
 export async function POST(request: NextRequest) {
   try {
-    const forbidden = await requireAdminDomain();
+    const forbidden = await requireAdminDomain({ message: 'Forbidden - admin domain required' });
     if (forbidden) {
       return forbidden;
     }

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { loadUnifiedTripData } from '@/app/lib/unifiedDataService';
 import { createExpenseLinkingService } from '@/app/lib/expenseLinkingService';
 import { TravelLinkInfo } from '@/app/lib/expenseTravelLookup';
-import { isAdminDomain } from '@/app/lib/server-domains';
+import { requireAdminDomain } from '@/app/lib/adminRouteGuard';
 
 const PRIVATE_NO_STORE_HEADERS = { 'Cache-Control': 'private, no-store' } as const;
 
@@ -50,24 +50,13 @@ function validateSplitConfiguration(
   return { valid: true };
 }
 
-const requireAdminDomain = async (): Promise<NextResponse<{ error: string }> | null> => {
-  const isAdmin = await isAdminDomain();
-  if (isAdmin) {
-    return null;
-  }
-
-  return NextResponse.json(
-    { error: 'Forbidden - admin domain required' },
-    { headers: PRIVATE_NO_STORE_HEADERS, status: 403 }
-  );
-};
 
 export async function GET(
   _request: NextRequest,
   { params }: { params: Promise<{ tripId: string }> }
 ) {
   try {
-    const forbidden = await requireAdminDomain();
+    const forbidden = await requireAdminDomain({ message: 'Forbidden - admin domain required', headers: PRIVATE_NO_STORE_HEADERS });
     if (forbidden) {
       return forbidden;
     }
@@ -260,7 +249,7 @@ export async function POST(
   { params }: { params: Promise<{ tripId: string }> }
 ) {
   try {
-    const forbidden = await requireAdminDomain();
+    const forbidden = await requireAdminDomain({ message: 'Forbidden - admin domain required', headers: PRIVATE_NO_STORE_HEADERS });
     if (forbidden) {
       return forbidden;
     }
@@ -363,7 +352,7 @@ export async function DELETE(
   { params }: { params: Promise<{ tripId: string }> }
 ) {
   try {
-    const forbidden = await requireAdminDomain();
+    const forbidden = await requireAdminDomain({ message: 'Forbidden - admin domain required', headers: PRIVATE_NO_STORE_HEADERS });
     if (forbidden) {
       return forbidden;
     }
