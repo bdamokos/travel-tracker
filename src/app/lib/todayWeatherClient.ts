@@ -165,8 +165,9 @@ export function createTodayWeatherStore({
 }
 
 export type DailyTodayWeatherStores = {
-  /** The store for the current UTC day; a new day disposes yesterday's store and loads the points again. */
+  /** The store for the current UTC day; a new day starts a new store and loads the points again. */
   current: () => TodayWeatherStore;
+  /** Disposes every store this map created. */
   dispose: () => void;
 };
 
@@ -183,18 +184,21 @@ export function createDailyTodayWeatherStores(
   let date = utcDay();
   let store = createTodayWeatherStore({ ...storeOptions, date });
   void store.load(pointKeys);
+  // Earlier days' stores stay alive until the map unmounts: markers bound before midnight still
+  // subscribe to them and must keep receiving their pending retries (bounded to ~70 s).
+  const allStores = [store];
   return {
     current: () => {
       const today = utcDay();
       if (today !== date) {
-        store.dispose();
         date = today;
         store = createTodayWeatherStore({ ...storeOptions, date });
+        allStores.push(store);
         void store.load(pointKeys);
       }
       return store;
     },
-    dispose: () => store.dispose()
+    dispose: () => allStores.forEach(s => s.dispose())
   };
 }
 

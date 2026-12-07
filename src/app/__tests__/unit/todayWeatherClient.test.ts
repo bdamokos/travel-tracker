@@ -205,6 +205,38 @@ describe('createDailyTodayWeatherStores', () => {
       .toEqual(['2026-12-06', '2026-12-07']);
     stores.dispose();
   });
+
+  it('keeps delivering pending retries to markers bound to the previous day\'s store', async () => {
+    jest.useFakeTimers();
+    let calls = 0;
+    const fetchImpl = jest.fn(async (url: string) => {
+      calls++;
+      const date = new URL(url, 'http://localhost').searchParams.get('date');
+      if (date === '2026-12-06' && calls === 1) {
+        return jsonResponse({ data: { results: {}, pending: [A], retryAfterMs: 5_000 } } as BatchBody);
+      }
+      return jsonResponse({ data: { results: { [A]: weather(date === '2026-12-07' ? 7 : 6) }, pending: [] } });
+    });
+    let nowISO = '2026-12-06T23:59:58.000Z';
+    const stores = createDailyTodayWeatherStores([A], {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      pendingRetryMs: 5_000,
+      now: () => new Date(nowISO)
+    });
+    const yesterday = stores.current();
+    const listener = jest.fn();
+    yesterday.subscribe(A, listener);
+    await jest.advanceTimersByTimeAsync(100);
+    expect(yesterday.get(A)).toBeUndefined();
+
+    nowISO = '2026-12-07T00:00:01.000Z';
+    expect(stores.current()).not.toBe(yesterday);
+    await jest.advanceTimersByTimeAsync(6_000);
+    expect(yesterday.get(A)?.temp).toBe(6);
+    expect(listener).toHaveBeenCalled();
+    stores.dispose();
+    await expect(yesterday.whenIdle()).resolves.toBeUndefined();
+  });
 });
 
 describe('bindPopupTodayWeather', () => {
