@@ -8,15 +8,26 @@ jest.mock('@/app/admin/components/TravelItemSelector', () => ({
   __esModule: true,
   default: ({
     initialValue,
+    onUserClear,
     onReferenceChange
   }: {
     initialValue?: TravelLinkInfo;
+    onUserClear?: () => void;
     onReferenceChange: (link: TravelLinkInfo | undefined) => void;
   }) => (
     <div>
       <span>{initialValue ? `Linked: ${initialValue.name}` : 'No link'}</span>
-      <button type="button" onClick={() => onReferenceChange(undefined)}>
+      <button
+        type="button"
+        onClick={() => {
+          onUserClear?.();
+          onReferenceChange(undefined);
+        }}
+      >
         Clear selector
+      </button>
+      <button type="button" onClick={() => onReferenceChange(undefined)}>
+        Simulate load failure reset
       </button>
     </div>
   )
@@ -69,10 +80,10 @@ function mockFetch(existingLinks: ExpenseLink[]): jest.Mock {
 const linkWrites = (fetchMock: jest.Mock): unknown[][] =>
   fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST' || init?.method === 'DELETE');
 
-function renderEditor(onSave = jest.fn()): jest.Mock {
+function renderEditor(onSave = jest.fn(), editedExpense: Expense = expense): jest.Mock {
   render(
     <ExpenseInlineEditor
-      expense={expense}
+      expense={editedExpense}
       onSave={onSave}
       onCancel={jest.fn()}
       currency="EUR"
@@ -151,5 +162,76 @@ describe('ExpenseInlineEditor link removal', () => {
 
     await waitFor(() => expect(onSave).toHaveBeenCalled());
     expect(linkWrites(fetchMock)).toHaveLength(0);
+  });
+
+  it('does not remove links when the selector resets itself after a failed load', async () => {
+    const legacyExpense = {
+      ...expense,
+      travelReference: { type: 'route', routeId: 'route-1', description: 'A to B' }
+    } as Expense;
+    const fetchMock = mockFetch([
+      { expenseId: 'expense-1', travelItemId: 'route-1', travelItemName: 'A to B', travelItemType: 'route' }
+    ]);
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const onSave = renderEditor(jest.fn(), legacyExpense);
+
+    const save = screen.getByRole('button', { name: 'Save' });
+    await screen.findByText('Linked: A to B');
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Simulate load failure reset' }));
+    fireEvent.click(save);
+
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    const writes = linkWrites(fetchMock);
+    writes.forEach(([, init]) => {
+      expect(JSON.parse((init as RequestInit).body as string).links).not.toEqual([]);
+    });
+    expect(onSave.mock.calls[0][0].travelReference).toEqual(legacyExpense.travelReference);
+  });
+
+  it('clears the legacy travelReference when the user removes the last multi-route link', async () => {
+    const legacyExpense = {
+      ...expense,
+      travelReference: { type: 'route', routeId: 'route-1', description: 'A to B' }
+    } as Expense;
+    const fetchMock = mockFetch([
+      { expenseId: 'expense-1', travelItemId: 'route-1', travelItemName: 'A to B', travelItemType: 'route' },
+      { expenseId: 'expense-1', travelItemId: 'route-2', travelItemName: 'B to C', travelItemType: 'route' }
+    ]);
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const onSave = renderEditor(jest.fn(), legacyExpense);
+
+    const save = screen.getByRole('button', { name: 'Save' });
+    await screen.findByText('Links: 2');
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Remove last link' }));
+    fireEvent.click(save);
+
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    expect(linkWrites(fetchMock)).toHaveLength(1);
+    expect(onSave.mock.calls[0][0].travelReference).toBeUndefined();
+  });
+
+  it('clears the legacy travelReference when the user unticks multi-link mode', async () => {
+    const legacyExpense = {
+      ...expense,
+      travelReference: { type: 'route', routeId: 'route-1', description: 'A to B' }
+    } as Expense;
+    const fetchMock = mockFetch([
+      { expenseId: 'expense-1', travelItemId: 'route-1', travelItemName: 'A to B', travelItemType: 'route' },
+      { expenseId: 'expense-1', travelItemId: 'route-2', travelItemName: 'B to C', travelItemType: 'route' }
+    ]);
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const onSave = renderEditor(jest.fn(), legacyExpense);
+
+    const save = screen.getByRole('button', { name: 'Save' });
+    await screen.findByText('Links: 2');
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(screen.getByLabelText('Link to multiple routes (split cost)'));
+    fireEvent.click(save);
+
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    expect(linkWrites(fetchMock)).toHaveLength(1);
+    expect(onSave.mock.calls[0][0].travelReference).toBeUndefined();
   });
 });
