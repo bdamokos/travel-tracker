@@ -1,0 +1,155 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+
+import ExpenseInlineEditor from '@/app/admin/components/ExpenseInlineEditor';
+import type { Expense } from '@/app/types';
+import type { TravelLinkInfo } from '@/app/lib/expenseTravelLookup';
+
+jest.mock('@/app/admin/components/TravelItemSelector', () => ({
+  __esModule: true,
+  default: ({
+    initialValue,
+    onReferenceChange
+  }: {
+    initialValue?: TravelLinkInfo;
+    onReferenceChange: (link: TravelLinkInfo | undefined) => void;
+  }) => (
+    <div>
+      <span>{initialValue ? `Linked: ${initialValue.name}` : 'No link'}</span>
+      <button type="button" onClick={() => onReferenceChange(undefined)}>
+        Clear selector
+      </button>
+    </div>
+  )
+}));
+
+jest.mock('@/app/admin/components/MultiRouteLinkManager', () => ({
+  __esModule: true,
+  default: ({
+    initialLinks,
+    onLinksChange
+  }: {
+    initialLinks: TravelLinkInfo[];
+    onLinksChange: (links: TravelLinkInfo[]) => void;
+  }) => (
+    <div>
+      <span>{`Links: ${initialLinks.length}`}</span>
+      <button type="button" onClick={() => onLinksChange([])}>
+        Remove last link
+      </button>
+    </div>
+  )
+}));
+
+const expense = {
+  id: 'expense-1',
+  date: new Date(2026, 5, 1),
+  amount: 25,
+  currency: 'EUR',
+  category: 'Food',
+  country: '',
+  description: 'Lunch'
+} as Expense;
+
+type ExpenseLink = {
+  expenseId: string;
+  travelItemId: string;
+  travelItemName: string;
+  travelItemType: 'route' | 'location';
+};
+
+const jsonResponse = (body: unknown): Response =>
+  ({ ok: true, status: 200, statusText: 'OK', json: async () => body }) as Response;
+
+function mockFetch(existingLinks: ExpenseLink[]): jest.Mock {
+  return jest.fn(async (_url: string, init?: RequestInit) =>
+    init?.method === 'POST' ? jsonResponse({ message: 'ok' }) : jsonResponse(existingLinks)
+  );
+}
+
+const linkWrites = (fetchMock: jest.Mock): unknown[][] =>
+  fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST' || init?.method === 'DELETE');
+
+function renderEditor(onSave = jest.fn()): jest.Mock {
+  render(
+    <ExpenseInlineEditor
+      expense={expense}
+      onSave={onSave}
+      onCancel={jest.fn()}
+      currency="EUR"
+      categories={['Food']}
+      countryOptions={[]}
+      travelLookup={null}
+      tripId="trip-1"
+    />
+  );
+  return onSave;
+}
+
+describe('ExpenseInlineEditor link removal', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+  });
+
+  it('removes a single link that was cleared before saving', async () => {
+    const fetchMock = mockFetch([
+      { expenseId: 'expense-1', travelItemId: 'route-1', travelItemName: 'A to B', travelItemType: 'route' }
+    ]);
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const onSave = renderEditor();
+
+    const save = screen.getByRole('button', { name: 'Save' });
+    await screen.findByText('Linked: A to B');
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Clear selector' }));
+    fireEvent.click(save);
+
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    const writes = linkWrites(fetchMock);
+    expect(writes).toHaveLength(1);
+    expect(writes[0][0]).toBe('/api/travel-data/trip-1/expense-links');
+    expect(JSON.parse((writes[0][1] as RequestInit).body as string)).toEqual({
+      expenseId: 'expense-1',
+      links: []
+    });
+  });
+
+  it('removes the last multi-route link before saving', async () => {
+    const fetchMock = mockFetch([
+      { expenseId: 'expense-1', travelItemId: 'route-1', travelItemName: 'A to B', travelItemType: 'route' },
+      { expenseId: 'expense-1', travelItemId: 'route-2', travelItemName: 'B to C', travelItemType: 'route' }
+    ]);
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const onSave = renderEditor();
+
+    const save = screen.getByRole('button', { name: 'Save' });
+    await screen.findByText('Links: 2');
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Remove last link' }));
+    fireEvent.click(save);
+
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    const writes = linkWrites(fetchMock);
+    expect(writes).toHaveLength(1);
+    expect(JSON.parse((writes[0][1] as RequestInit).body as string)).toEqual({
+      expenseId: 'expense-1',
+      links: []
+    });
+  });
+
+  it('does not touch links when an unlinked expense is saved unchanged', async () => {
+    const fetchMock = mockFetch([]);
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const onSave = renderEditor();
+
+    const save = screen.getByRole('button', { name: 'Save' });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    expect(linkWrites(fetchMock)).toHaveLength(0);
+  });
+});

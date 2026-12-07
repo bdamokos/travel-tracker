@@ -49,6 +49,7 @@ export default function ExpenseInlineEditor({
   // Load existing links for this expense
   const {
     isLoading: linksLoading,
+    hadLinks,
     error: linksLoadError,
     singleLink: selectedTravelLinkInfo,
     multiLinks,
@@ -108,12 +109,14 @@ export default function ExpenseInlineEditor({
       // InPlaceEditor's onSave doesn't handle links, so we always save via hook
       if (formData.id && tripId) {
         const linksToSave = useMultiLink ? multiLinks : selectedTravelLinkInfo;
+        const hasLinks = Array.isArray(linksToSave) ? linksToSave.length > 0 : Boolean(linksToSave);
+        const removedAllLinks = !hasLinks && !linksLoading && hadLinks;
 
-        if (linksToSave && (Array.isArray(linksToSave) ? linksToSave.length > 0 : true)) {
+        if (hasLinks || removedAllLinks) {
           const result = await saveLinks({
             expenseId: formData.id,
             tripId,
-            links: linksToSave
+            links: hasLinks ? linksToSave : []
           });
           if (!result.success) {
             // Show the specific error returned from the save operation

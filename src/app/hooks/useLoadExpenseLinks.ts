@@ -12,6 +12,8 @@ interface ExpenseLinkResponse {
 
 export interface UseLoadExpenseLinksResult {
   isLoading: boolean;
+  /** True when the server returned at least one link for this expense on load. */
+  hadLinks: boolean;
   error: string | null;
   singleLink: TravelLinkInfo | undefined;
   multiLinks: TravelLinkInfo[];
@@ -32,6 +34,7 @@ export function useLoadExpenseLinks(
   shouldLoad: boolean = true
 ): UseLoadExpenseLinksResult {
   const [isLoading, setIsLoading] = useState(false);
+  const [hadLinks, setHadLinks] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [singleLink, setSingleLink] = useState<TravelLinkInfo | undefined>(undefined);
   const [multiLinks, setMultiLinks] = useState<TravelLinkInfo[]>([]);
@@ -41,6 +44,7 @@ export function useLoadExpenseLinks(
     setSingleLink(undefined);
     setMultiLinks([]);
     setIsMultiLinkMode(false);
+    setHadLinks(false);
     setError(null);
   }, []);
 
@@ -68,6 +72,7 @@ export function useLoadExpenseLinks(
 
         const links: ExpenseLinkResponse[] = await response.json();
         const expenseLinks = links.filter(link => link.expenseId === expenseId);
+        setHadLinks(expenseLinks.length > 0);
 
         if (expenseLinks.length > 1) {
           setIsMultiLinkMode(true);
@@ -112,6 +117,7 @@ export function useLoadExpenseLinks(
 
   return {
     isLoading,
+    hadLinks,
     error,
     singleLink,
     multiLinks,
