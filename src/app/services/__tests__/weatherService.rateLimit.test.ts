@@ -25,7 +25,7 @@ describe('weatherService rate limit handling', () => {
 
   it('retries on 429 using Retry-After when provided', async () => {
     const fetchMock = jest.fn()
-      .mockResolvedValueOnce(createJsonResponse(429, { error: true }, { 'Retry-After': '2' }))
+      .mockResolvedValueOnce(createJsonResponse(429, { error: true }, { 'Retry-After': '5' }))
       .mockResolvedValueOnce(createJsonResponse(200, { ok: true }));
     global.fetch = fetchMock as typeof fetch;
 
@@ -40,11 +40,13 @@ describe('weatherService rate limit handling', () => {
     const response = await weatherServiceTestUtils.rateLimitedFetch('https://example.test/open-meteo');
     const waits = timeoutSpy.mock.calls
       .map(call => Number(call[1] ?? 0))
-      .filter(ms => Number.isFinite(ms) && ms > 0);
+      .filter(ms => Number.isFinite(ms) && ms > 0 && ms !== UPSTREAM_REQUEST_TIMEOUT_MS);
 
     expect(response.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(waits.some(ms => ms >= 2000)).toBe(true);
+    // Exceeds the 2 s fallback backoff, so it only passes when the header is honoured
+    // (small slack: the wait is computed from elapsed wall-clock time).
+    expect(waits.some(ms => ms >= 4500)).toBe(true);
   });
 
   it('uses RateLimit-Reset header when Retry-After is absent', async () => {
@@ -64,10 +66,11 @@ describe('weatherService rate limit handling', () => {
     const response = await weatherServiceTestUtils.rateLimitedFetch('https://example.test/open-meteo');
     const waits = timeoutSpy.mock.calls
       .map(call => Number(call[1] ?? 0))
-      .filter(ms => Number.isFinite(ms) && ms > 0);
+      .filter(ms => Number.isFinite(ms) && ms > 0 && ms !== UPSTREAM_REQUEST_TIMEOUT_MS);
 
     expect(response.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(waits.some(ms => ms >= 3000)).toBe(true);
+    // 3 s header vs the 2 s fallback backoff: only passes when RateLimit-Reset is honoured.
+    expect(waits.some(ms => ms >= 2500)).toBe(true);
   });
 });
