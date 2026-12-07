@@ -46,7 +46,7 @@ describe('Debug Frontend Flow', () => {
     console.log('🔄 Testing direct route generation...')
     const transportation: Transportation = {
       id: 'test-route-1',
-      type: 'train',
+      type: 'plane',
       from: 'London',
       to: 'Paris',
       fromCoordinates: [51.5074, -0.1278],
@@ -70,7 +70,7 @@ describe('Debug Frontend Flow', () => {
       to: 'Paris',
       fromCoords: [51.5074, -0.1278],
       toCoords: [48.8566, 2.3522],
-      transportType: 'train',
+      transportType: 'plane',
       date: new Date(),
       duration: '2h 30min',
       notes: 'Test route',
