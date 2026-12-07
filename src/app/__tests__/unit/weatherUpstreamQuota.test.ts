@@ -237,6 +237,68 @@ describe('batch on a spent allowance', () => {
   });
 });
 
+describe('stale fallback timing', () => {
+  it('serves a failed point\'s stale row before the deadline while another chunk is still running', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    const stalePoint: [number, number] = [-10, -10];
+    let warm: unknown = null;
+    void weatherService.getTodayWeatherBatch([stalePoint]).then(value => {
+      warm = value;
+    });
+    await driveUntil(() => warm !== null, 60_000, 'warm stale point');
+
+    jest.setSystemTime(NOW_MS + 2 * 60 * 60_000);
+    weatherServiceTestUtils.resetRateLimitStateForTests();
+    // First chunk (with the stale point) is refused at once; the second answers after 10 s.
+    global.fetch = jest.fn(async (input: RequestInfo | URL): Promise<Response> => {
+      const latitudes = new URL(String(input)).searchParams.get('latitude') ?? '';
+      if (latitudes.startsWith('-10')) return new Response('{}', { status: 400 });
+      await new Promise(resolve => setTimeout(resolve, 10_000));
+      return new Response('{}', { status: 500 });
+    }) as unknown as typeof fetch;
+    const others: Array<[number, number]> = Array.from({ length: 50 }, (_, i) => [20 + i * 0.1, 20]);
+    let result: Awaited<ReturnType<typeof weatherService.getTodayWeatherBatch>> | null = null;
+    void weatherService.getTodayWeatherBatch([stalePoint, ...others], { deadlineMs: 5_000 }).then(value => {
+      result = value;
+    });
+    await driveUntil(() => result !== null, 60_000, 'deadline batch');
+    expect(result!.results['-10.0000,-10.0000']).toBeDefined();
+    expect(result!.stale).toEqual(['-10.0000,-10.0000']);
+    expect(result!.unavailable).not.toContain('-10.0000,-10.0000');
+    expect(result!.pending.length).toBeGreaterThan(0);
+  });
+});
+
+describe('low configured hour budget', () => {
+  it('splits a batch to fit WEATHER_UPSTREAM_MAX_WEIGHT_PER_HOUR instead of refusing all of it', async () => {
+    const saved = { ...process.env };
+    process.env.WEATHER_UPSTREAM_MAX_WEIGHT_PER_HOUR = '20';
+    try {
+      let fresh: WeatherModule | null = null;
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        fresh = require('@/app/services/weatherService');
+      });
+      fresh!.weatherServiceTestUtils.resetRateLimitStateForTests();
+      const sim = createOpenMeteoSimulator();
+      sim.install();
+      const points: Array<[number, number]> = Array.from({ length: 30 }, (_, i) => [30 + i * 0.1, 30]);
+      let done: Awaited<ReturnType<WeatherModule['weatherService']['getTodayWeatherBatch']>> | null = null;
+      void fresh!.weatherService.getTodayWeatherBatch(points).then(value => {
+        done = value;
+      });
+      await driveUntil(() => done !== null, 120_000, 'low hour cap batch');
+      expect(Object.keys(done!.results)).toHaveLength(20);
+      expect(done!.unavailable).toHaveLength(10);
+      expect(sim.requests.map(r => r.locations)).toEqual([20]);
+      fresh!.weatherServiceTestUtils.resetRateLimitStateForTests();
+    } finally {
+      process.env = saved;
+    }
+  });
+});
+
 describe('low configured minute budget', () => {
   it('splits batches so no single request exceeds WEATHER_UPSTREAM_MAX_WEIGHT_PER_MINUTE', async () => {
     const saved = { ...process.env };

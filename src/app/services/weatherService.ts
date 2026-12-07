@@ -1237,12 +1237,13 @@ async function readExpiredSingleDay(coords: [number, number], dayISO: string): P
 
 /**
  * Locations per multi-location forecast request: at most OPEN_METEO_MAX_LOCATIONS_PER_REQUEST, and
- * small enough that one request fits the priority's per-minute budget, so a low configured limit
- * splits batches instead of letting one request exceed it.
+ * small enough that one request fits the priority's per-minute budget and the hour and day caps, so
+ * a low configured limit splits batches instead of letting one request exceed (or be refused by) it.
  */
 function forecastChunkSize(dayISO: string, priority: WeatherFetchPriority): number {
   const perLocationWeight = upstreamRequestWeight(buildOpenMeteoDailyUrl([0], [0], dayISO, dayISO, 'forecast'));
-  const fitting = Math.floor(minuteLimitFor(priority) / perLocationWeight);
+  const budget = Math.min(minuteLimitFor(priority), UPSTREAM_WEIGHTED_CALLS_PER_HOUR, UPSTREAM_WEIGHTED_CALLS_PER_DAY);
+  const fitting = Math.floor(budget / perLocationWeight);
   return Math.max(1, Math.min(OPEN_METEO_MAX_LOCATIONS_PER_REQUEST, fitting));
 }
 
@@ -1313,30 +1314,6 @@ async function fetchForecastDayChunk(
     outcome = await attemptForecastDayChunk(points, dayISO, priority);
   }
   return outcome.found;
-}
-
-/**
- * Stale rows beat no rows: a point whose fresh fetch failed (spent allowance, upstream error) gets
- * its expired single-day row when one exists, as `getWeatherForLocation` does for ranges.
- */
-async function fillUnavailableFromStaleRows(
-  points: BatchPoint[],
-  dayISO: string,
-  results: Record<string, WeatherData>,
-  unavailable: Set<string>,
-  staleKeys: Set<string>
-): Promise<void> {
-  const candidates = points.filter(point => unavailable.has(point.key) && !results[point.key]);
-  if (candidates.length === 0) return;
-  const rows = await Promise.all(candidates.map(point => readExpiredSingleDay(point.coords, dayISO)));
-  candidates.forEach((point, idx) => {
-    const row = rows[idx];
-    if (!row) return;
-    results[point.key] = row;
-    staleKeys.add(point.key);
-    unavailable.delete(point.key);
-  });
-  if (staleKeys.size > 0) log('batch:stale-fallback', { dayISO, stale: staleKeys.size });
 }
 
 class WeatherService {
@@ -1555,8 +1532,7 @@ class WeatherService {
 
     const priority: WeatherFetchPriority = options.priority ?? 'interactive';
     const staleKeys = new Set<string>();
-    const work = this.fillTodayWeatherBatch(ordered, dayISO, results, unavailable, priority)
-      .then(() => fillUnavailableFromStaleRows(ordered, dayISO, results, unavailable, staleKeys));
+    const work = this.fillTodayWeatherBatch(ordered, dayISO, results, unavailable, staleKeys, priority);
     if (options.deadlineMs != null) {
       const outcome = await withDeadline(work, options.deadlineMs);
       if (outcome.status === 'timeout') {
@@ -1586,9 +1562,22 @@ class WeatherService {
     dayISO: string,
     results: Record<string, WeatherData>,
     unavailable: Set<string>,
+    staleKeys: Set<string>,
     priority: WeatherFetchPriority
   ): Promise<void> {
     const now = new Date();
+    // Stale rows beat no rows: a point without fresh weather gets its expired single-day row when one
+    // exists. It stays `pending` (neither result nor unavailable) until that lookup finishes.
+    const settleWithoutFreshRow = async (point: BatchPoint): Promise<void> => {
+      const stale = await readExpiredSingleDay(point.coords, dayISO);
+      if (stale) {
+        results[point.key] = stale;
+        staleKeys.add(point.key);
+        log('batch:stale-fallback', { dayISO, key: point.key });
+      } else {
+        unavailable.add(point.key);
+      }
+    };
     const cachedRows = await Promise.all(ordered.map(point => readFreshSingleDay(point.coords, dayISO, now)));
     const misses: BatchPoint[] = [];
     ordered.forEach((point, idx) => {
@@ -1605,12 +1594,12 @@ class WeatherService {
     if (isWithinForecastWindow(dayISO, now)) {
       // Join identical in-flight work (another batch, the preloader or /api/weather/date) and
       // register our own per-point promises synchronously so later callers can join us.
-      const settlePoint = (point: BatchPoint, rows: WeatherData[]): void => {
+      const settlePoint = async (point: BatchPoint, rows: WeatherData[]): Promise<void> => {
         const row = rows.find(d => d.date === dayISO);
         if (row) {
           results[point.key] = row;
         } else {
-          unavailable.add(point.key);
+          await settleWithoutFreshRow(point);
         }
       };
       const waits: Array<Promise<void>> = [];
@@ -1663,7 +1652,7 @@ class WeatherService {
     // Outside the forecast window a per-point fallback would cost ~10 archive calls per point
     // (historical average). Batches serve popups for today only, so such points are unavailable.
     log('batch:outside-forecast-window', { dayISO, misses: misses.length });
-    misses.forEach(point => unavailable.add(point.key));
+    await Promise.all(misses.map(settleWithoutFreshRow));
   }
 
   async getWeatherForecast(coords: [number, number], days: number): Promise<WeatherData[]> {
