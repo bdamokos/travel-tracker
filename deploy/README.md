@@ -119,7 +119,7 @@ run ID and target) from `prepare` to `start` and only promotes the target after 
 so a failed deploy never changes the rollback target and overlapping deploys are refused. A failed
 run releases the lock; if a crash leaves it behind, remove the directory once no deploy is running. The data
 directory is backed up to `~/.local/state/travel-tracker/backups` while the services are stopped.
-`restore.sh` stops and restarts the services through `remote-deploy.sh` on the recorded image. Do not
+`restore.sh` stops and restarts the services through `remote-deploy.sh` on the recorded image. After a successful start, only this project's superseded images are removed, by exact ID; the deployed and previous images stay, and `prepare` pulls a target only when it is missing locally, so a rollback works without the registry while its image is still on the host. Do not
 keep a separate hand-edited compose file on the host; change `docker-compose.prod.yml` instead.
 
 ---
