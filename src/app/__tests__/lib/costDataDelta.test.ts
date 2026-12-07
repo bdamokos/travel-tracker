@@ -198,3 +198,16 @@ describe('collection delta null semantics', () => {
     expect(merged[0].amount).toBe(2);
   });
 });
+
+describe('collection delta producer and unchanged nulls', () => {
+  it('keeps a stored null that did not change when another field is updated', async () => {
+    const { applyCollectionDelta, createCollectionDelta } = await import('@/app/lib/collectionDelta');
+    type Item = { id: string; memo?: string | null; amount: number };
+    const before: Item[] = [{ id: 'a', memo: null, amount: 1 }];
+    const after: Item[] = [{ id: 'a', memo: null, amount: 2 }];
+    const delta = JSON.parse(JSON.stringify(createCollectionDelta<Item>(before, after)));
+    const merged = applyCollectionDelta<Item>(before, delta);
+    expect(merged[0].memo).toBeNull();
+    expect(merged[0].amount).toBe(2);
+  });
+});

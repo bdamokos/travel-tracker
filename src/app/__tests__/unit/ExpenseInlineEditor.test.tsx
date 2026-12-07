@@ -8,15 +8,18 @@ jest.mock('@/app/admin/components/TravelItemSelector', () => ({
   __esModule: true,
   default: ({
     initialValue,
+    loadExistingLink,
     onUserClear,
     onReferenceChange
   }: {
     initialValue?: TravelLinkInfo;
+    loadExistingLink?: boolean;
     onUserClear?: () => void;
     onReferenceChange: (link: TravelLinkInfo | undefined) => void;
   }) => (
     <div>
       <span>{initialValue ? `Linked: ${initialValue.name}` : 'No link'}</span>
+      <span>{loadExistingLink === false ? 'selector-cache-off' : 'selector-cache-on'}</span>
       <button
         type="button"
         onClick={() => {
@@ -108,6 +111,12 @@ describe('ExpenseInlineEditor link removal', () => {
   afterEach(() => {
     global.fetch = originalFetch;
     jest.restoreAllMocks();
+  });
+
+  it('makes the editor\'s loaded links authoritative over the selector\'s own link cache', async () => {
+    global.fetch = mockFetch([]) as unknown as typeof fetch;
+    renderEditor();
+    expect(await screen.findByText('selector-cache-off')).toBeInTheDocument();
   });
 
   it('removes a single link that was cleared before saving', async () => {

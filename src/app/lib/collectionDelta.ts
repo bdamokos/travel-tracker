@@ -69,6 +69,9 @@ export const createCollectionDelta = <T extends EntityWithId>(
       for (const key of Object.keys(previousItem)) {
         if (previousItem[key] !== undefined && previousItem[key] !== null && next[key] === undefined) {
           next[key] = null;
+        } else if (previousItem[key] === null && next[key] === null) {
+          // An unchanged stored null is not a removal; omit it so apply keeps it.
+          delete next[key];
         }
       }
       return next as typeof item;

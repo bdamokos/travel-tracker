@@ -110,10 +110,12 @@ export default function ExpenseInlineEditor({
       // Save expense links first if needed
       // InPlaceEditor's onSave doesn't handle links, so we always save via hook
       const hasLinksToKeep = useMultiLink ? multiLinks.length > 0 : Boolean(selectedTravelLinkInfo);
+      // Snapshot before awaiting: link controls stay usable while the save runs.
+      const userClearedLinks = userClearedLinksRef.current;
       if (formData.id && tripId) {
         const linksToSave = useMultiLink ? multiLinks : selectedTravelLinkInfo;
         const hasLinks = Array.isArray(linksToSave) ? linksToSave.length > 0 : Boolean(linksToSave);
-        const userRemovedLinks = userClearedLinksRef.current && !hasLinks;
+        const userRemovedLinks = userClearedLinks && !hasLinks;
         const removedAllLinks = userRemovedLinks && !linksLoading && hadLinks;
 
         if (hasLinks || removedAllLinks) {
@@ -136,7 +138,7 @@ export default function ExpenseInlineEditor({
 
       // Save the expense data (links already saved above)
       // A cleared link must also drop the legacy reference, or the GET endpoint rebuilds the link from it
-      const savedExpense = userClearedLinksRef.current && !hasLinksToKeep
+      const savedExpense = userClearedLinks && !hasLinksToKeep
         ? { ...formData, travelReference: undefined }
         : formData;
       onSave(savedExpense);
@@ -357,6 +359,8 @@ export default function ExpenseInlineEditor({
               travelLookup={travelLookup}
               transactionDate={formData.date}
               initialValue={selectedTravelLinkInfo}
+              // useLoadExpenseLinks is the source of truth; the selector's own SWR cache can still hold a removed link.
+              loadExistingLink={false}
               onUserClear={() => { userClearedLinksRef.current = true; }}
               onReferenceChange={(travelLinkInfo) => {
                 setSelectedTravelLinkInfo(travelLinkInfo);
