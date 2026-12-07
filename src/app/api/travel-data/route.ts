@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { updateTravelData, loadUnifiedTripData, deleteTripWithBackup } from '@/app/lib/unifiedDataService';
 import { filterTravelDataForServer } from '@/app/lib/serverPrivacyUtils';
-import { isAdminDomain, isAdminHost } from '@/app/lib/server-domains';
+import { isAdminHost } from '@/app/lib/server-domains';
+import { requireAdminDomain } from '@/app/lib/adminRouteGuard';
 import { validateAndNormalizeCompositeRoute } from '@/app/lib/compositeRouteValidation';
 import { applyTravelDataDelta, isTravelDataDelta, isTravelDataDeltaEmpty } from '@/app/lib/travelDataDelta';
 import { dateReviver } from '@/app/lib/jsonDateReviver';
@@ -155,23 +156,10 @@ const normalizeCompositeRoutes = (
   return { routes: normalized as RoutePayload[] };
 };
 
-const requireAdminDomain = async (
-  operation: string
-): Promise<NextResponse<{ error: string }> | null> => {
-  const isAdmin = await isAdminDomain();
-  if (isAdmin) {
-    return null;
-  }
-
-  return NextResponse.json(
-    { error: `${operation} operation only allowed on admin domain` },
-    { status: 403 }
-  );
-};
 
 export async function POST(request: NextRequest) {
   try {
-    const forbidden = await requireAdminDomain('Create');
+    const forbidden = await requireAdminDomain({ message: 'Create operation only allowed on admin domain' });
     if (forbidden) {
       return forbidden;
     }
@@ -291,7 +279,7 @@ export async function GET(request: NextRequest) {
 
 export async function PUT(request: NextRequest) {
   try {
-    const forbidden = await requireAdminDomain('Update');
+    const forbidden = await requireAdminDomain({ message: 'Update operation only allowed on admin domain' });
     if (forbidden) {
       return forbidden;
     }
@@ -356,7 +344,7 @@ export async function PUT(request: NextRequest) {
 
 export async function PATCH(request: NextRequest) {
   try {
-    const forbidden = await requireAdminDomain('Patch');
+    const forbidden = await requireAdminDomain({ message: 'Patch operation only allowed on admin domain' });
     if (forbidden) {
       return forbidden;
     }
@@ -628,7 +616,7 @@ export async function PATCH(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    const forbidden = await requireAdminDomain('Delete');
+    const forbidden = await requireAdminDomain({ message: 'Delete operation only allowed on admin domain' });
     if (forbidden) {
       return forbidden;
     }

@@ -37,6 +37,20 @@ const eslintConfig = [
       "jsx-a11y/no-static-element-interactions": "error",
     },
   },
+  {
+    // The admin guard has one definition; local copies drift (message, headers) and hide gaps.
+    files: ["src/**/*.{ts,tsx}"],
+    ignores: ["src/app/lib/adminRouteGuard.ts"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "VariableDeclarator[id.name='requireAdminDomain'], FunctionDeclaration[id.name='requireAdminDomain']",
+          message: "Do not redefine the admin guard. Import requireAdminDomain from '@/app/lib/adminRouteGuard'.",
+        },
+      ],
+    },
+  },
 ];
 
 export default eslintConfig;
