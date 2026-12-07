@@ -147,7 +147,8 @@ case "${1:-}" in
             exit 1
         fi
         echo "📌 Target image: $target"
-        docker pull "$target" >/dev/null
+        # A rollback target is usually still on the host; pull only when it is not.
+        docker image inspect "$target" >/dev/null 2>&1 || docker pull "$target" >/dev/null
         printf '%s\n' "$target" > "$LOCK_DIR/image"
         stop_services "$current"
         ;;
@@ -161,13 +162,16 @@ case "${1:-}" in
             printf '%s\n' "$current" > .deployed-image.previous
         fi
         printf '%s\n' "$target" > .deployed-image
+        # Clean up while still holding the lock, so a following deploy cannot pull an image that this
+        # cleanup would then remove. Cleanup is best-effort: the services are already running.
+        echo "🧹 Removing superseded $IMAGE_REPO images (keeping the deployed and rollback images)..."
+        remove_superseded_images "$target" "$(recorded_image .deployed-image.previous)" \
+            || echo "⚠️  Image cleanup did not finish; the deployment itself succeeded."
         rm -rf "$LOCK_DIR"
         echo ""
         echo "🌐 Admin Interface: http://127.0.0.1:${ADMIN_PORT:-3001} (via Cloudflare Tunnel/Access)"
         echo "🌐 Embed Interface: http://127.0.0.1:${EMBED_PORT:-3002} (via Cloudflare Tunnel)"
         echo "💾 Data is persisted at: $DATA_PATH"
-        echo "🧹 Removing superseded $IMAGE_REPO images (keeping the deployed and rollback images)..."
-        remove_superseded_images "$target" "$(recorded_image .deployed-image.previous)"
         ;;
     release)
         if [ -n "${2:-}" ] && [ "$(lock_owner)" = "$2" ]; then
