@@ -79,10 +79,13 @@ function buildTrip(
   const rand = mulberry32(seed ^ 0x9e3779b9);
   const stays: SyntheticStay[] = [];
   const pastCount = visitOrder.length - futureStays;
-  // Past multi-month trip: starts ~200 days ago, consecutive stays of 1–4 nights.
-  let cursor = -200;
+  // Past multi-month trip: consecutive stays of 1–4 nights. Durations are drawn first so the
+  // sequence can be placed to end before today; it starts ~200 days ago unless it needs more room.
+  const durations = Array.from({ length: pastCount }, () => 1 + Math.floor(rand() * 4));
+  const totalNights = durations.reduce((sum, nights) => sum + nights, 0);
+  let cursor = Math.min(-200, -1 - totalNights);
   for (let i = 0; i < pastCount; i++) {
-    const nights = 1 + Math.floor(rand() * 4);
+    const nights = durations[i];
     const coordIndex = visitOrder[i];
     stays.push({
       id: `${id}-stay-${i + 1}`,
