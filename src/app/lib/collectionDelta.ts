@@ -127,8 +127,9 @@ export const applyCollectionDelta = <T extends EntityWithId>(
 
       const next = cloneSerializable(candidate);
       const combined: Record<string, unknown> = { ...merged[existingIndex], ...next };
-      for (const key of Object.keys(combined)) {
-        if (key !== 'id' && combined[key] === null) {
+      // Only a null sent in this delta clears a field; nulls already stored stay as they are.
+      for (const [key, value] of Object.entries(next as Record<string, unknown>)) {
+        if (key !== 'id' && value === null) {
           delete combined[key];
         }
       }

@@ -186,3 +186,15 @@ describe('costDataDelta', () => {
     expect(merged.expenses[0].amount).toBe(10);
   });
 });
+
+describe('collection delta null semantics', () => {
+  it('clears only fields sent as null in this delta and keeps nulls already stored', async () => {
+    const { applyCollectionDelta } = await import('@/app/lib/collectionDelta');
+    type Item = { id: string; note?: string | null; memo?: string | null; amount: number };
+    const existing: Item[] = [{ id: 'a', note: 'keep me?', memo: null, amount: 1 }];
+    const merged = applyCollectionDelta<Item>(existing, { updated: [{ id: 'a', note: null, amount: 2 } as Item] });
+    expect(merged[0]).not.toHaveProperty('note');
+    expect(merged[0].memo).toBeNull();
+    expect(merged[0].amount).toBe(2);
+  });
+});
