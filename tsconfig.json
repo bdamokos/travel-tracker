@@ -42,7 +42,6 @@
   },
   "include": [
     "next-env.d.ts",
-    "instrumentation.ts",
     "src/**/*.ts",
     "src/**/*.tsx",
     ".next/types/**/*.ts",
