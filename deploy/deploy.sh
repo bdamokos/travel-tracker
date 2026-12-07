@@ -17,6 +17,11 @@
 # Follow logs:              ./deploy.sh --follow-logs
 #                          ./deploy.sh -f
 # Combined:                 ./deploy.sh -d -f
+# Roll back to the previous image (no rebuild):
+#                          ./deploy.sh --rollback
+#
+# The host runs docker-compose.prod.yml with Docker Compose v2 (`docker compose`), pinned to an
+# image digest; the host-side steps live in remote-deploy.sh.
 #
 # ==============================================================================
 
@@ -49,8 +54,17 @@ SSH_OPTS=(
     -o ServerAliveCountMax=5
 )
 
-# Clean up SSH control socket on exit
+# Run ID for the host-side deploy lock (remote-deploy.sh); released on exit if the run fails
+RUN_ID="$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"
+REMOTE_LOCK_HELD=false
+
+# Release the host-side deploy lock after a failed run, then clean up the SSH control socket
 cleanup_ssh() {
+    if [ "$REMOTE_LOCK_HELD" = true ]; then
+        echo "🔓 Releasing the deploy lock on the Pi after the failed run..."
+        ssh "${SSH_OPTS[@]}" "$PI_USER@$PI_HOST" "bash $DEPLOY_PATH/remote-deploy.sh release $RUN_ID" \
+            || echo "⚠️  Could not release $DEPLOY_PATH/.deploy.lock; remove it once no deploy is running."
+    fi
     if [ -n "${PI_HOST:-}" ] && [ -S "$SSH_CONTROL_PATH" ]; then
         ssh -O exit -o ControlPath="$SSH_CONTROL_PATH" "$PI_USER@$PI_HOST" 2>/dev/null || true
     fi
@@ -61,6 +75,7 @@ trap cleanup_ssh EXIT
 # Default flag values
 FOLLOW_LOGS=false
 DEPLOY_ONLY=false
+ROLLBACK=false
 
 # Parse command line arguments
 parse_args() {
@@ -74,12 +89,18 @@ parse_args() {
                 DEPLOY_ONLY=true
                 shift
                 ;;
+            -r|--rollback)
+                ROLLBACK=true
+                DEPLOY_ONLY=true
+                shift
+                ;;
             -h|--help)
                 echo "Usage: $0 [OPTIONS]"
                 echo ""
                 echo "Options:"
                 echo "  -f, --follow-logs    Follow container logs after deployment"
-                echo "  -d, --deploy-only    Skip build and push, deploy only"
+                echo "  -d, --deploy-only    Skip build and push, deploy the registry's latest image"
+                echo "  -r, --rollback       Redeploy the previously deployed image digest (no build)"
                 echo "  -h, --help          Show this help message"
                 echo ""
                 echo "Examples:"
@@ -136,7 +157,7 @@ follow_logs() {
     echo ""
     
     # Use -t flag for interactive terminal to properly handle Ctrl+C
-    ssh "${SSH_OPTS[@]}" -t "$PI_USER@$PI_HOST" "cd $DEPLOY_PATH && docker-compose -f docker-compose.prod.yml logs -f"
+    ssh "${SSH_OPTS[@]}" -t "$PI_USER@$PI_HOST" "bash $DEPLOY_PATH/remote-deploy.sh logs"
 }
 
 # Validate configuration
@@ -197,53 +218,18 @@ echo "📋 Deploying Travel Tracker to $PI_USER@$PI_HOST..."
 # Copy deployment files to Pi
 echo "📦 Copying deployment files to Pi..."
 run_ssh "mkdir -p $DEPLOY_PATH"
-run_scp docker-compose.prod.yml .env "$PI_USER@$PI_HOST:$DEPLOY_PATH/"
+run_scp docker-compose.prod.yml remote-deploy.sh .env "$PI_USER@$PI_HOST:$DEPLOY_PATH/"
 
-# Run deployment commands on Pi
+# Resolve the image digest and stop the running services on the Pi
 echo "🔄 Running deployment on Pi..."
-run_ssh "
-    set -e
-    cd $DEPLOY_PATH
-    
-    # Load environment variables
-    set -a
-    source .env
-    set +a
-    
-    # Default values and expand paths
-    DATA_PATH=\${DATA_PATH:-~/travel-tracker/data}
-    DATA_PATH=\$(eval echo \$DATA_PATH)
-
-    # Compute image registry host used by docker-compose
-    # Prefer REGISTRY_PULL_HOST if set; otherwise fall back to REGISTRY_HOST
-    IMAGE_REGISTRY=\${REGISTRY_PULL_HOST:-\$REGISTRY_HOST}
-    export IMAGE_REGISTRY
-    
-    echo \"📁 Setting up Travel Tracker deployment on Pi...\"
-    
-    # Create data directory if it doesn't exist
-    echo \"📁 Creating data directory at \$DATA_PATH...\"
-    mkdir -p \$DATA_PATH
-    
-    # Export DATA_PATH for docker compose
-    export DATA_PATH
-    
-    # Check if docker-compose is available
-    if ! command -v docker-compose &> /dev/null; then
-        echo \"❌ Error: docker-compose not found on Pi\"
-        echo \"Please install docker-compose on your Pi:\"
-        echo \"  sudo apt update && sudo apt install docker-compose\"
-        exit 1
-    fi
-    
-    # Pull latest image
-    echo \"⬇️  Pulling latest image from registry...\"
-    docker-compose -f docker-compose.prod.yml pull
-    
-    # Stop existing containers
-    echo \"⏹️  Stopping existing containers...\"
-    docker-compose -f docker-compose.prod.yml down
-"
+if [ "$ROLLBACK" = true ]; then
+    PREPARE_MODE=rollback
+else
+    PREPARE_MODE=latest
+fi
+# prepare releases its own lock when it fails, so mark it held only after it succeeds
+run_ssh "bash $DEPLOY_PATH/remote-deploy.sh prepare $PREPARE_MODE $RUN_ID"
+REMOTE_LOCK_HELD=true
 
 # Create local backup of remote data directory
 echo "💾 Creating local backup of remote data directory..."
@@ -254,15 +240,7 @@ BACKUP_TIMESTAMP=$(date +"%Y%m%d-%H%M%S")
 LOCAL_BACKUP_FILE="$LOCAL_BACKUP_DIR/data-$BACKUP_TIMESTAMP.tar.gz"
 
 # Resolve remote data path
-REMOTE_DATA_PATH=$(run_ssh "
-    cd $DEPLOY_PATH
-    set -a
-    source .env
-    set +a
-    DATA_PATH=\${DATA_PATH:-~/travel-tracker/data}
-    DATA_PATH=\$(eval echo \$DATA_PATH)
-    printf '%s' \"\$DATA_PATH\"
-")
+REMOTE_DATA_PATH=$(run_ssh "bash $DEPLOY_PATH/remote-deploy.sh data-path")
 REMOTE_DATA_PATH=$(echo "$REMOTE_DATA_PATH" | tr -d '\r')
 if [ -z "$REMOTE_DATA_PATH" ]; then
     echo "❌ Failed to resolve remote data path."
@@ -320,41 +298,12 @@ if ! ls -1t "$LOCAL_BACKUP_DIR"; then
 fi
 
 # Restart services after local backup
-run_ssh "
-    set -e
-    cd $DEPLOY_PATH
-    
-    # Reload environment variables
-    set -a
-    source .env
-    set +a
-    
-    DATA_PATH=\${DATA_PATH:-~/travel-tracker/data}
-    DATA_PATH=\$(eval echo \$DATA_PATH)
-    export DATA_PATH
-    IMAGE_REGISTRY=\${REGISTRY_PULL_HOST:-\$REGISTRY_HOST}
-    export IMAGE_REGISTRY
-    
-    # Start services
-    echo \"▶️  Starting services...\"
-    docker-compose -f docker-compose.prod.yml up -d
-    
-    # Show status
-    echo \"📊 Deployment completed! Services status:\"
-    docker-compose -f docker-compose.prod.yml ps
-    
-    echo \"\"
-    echo \"🌐 Services are running on:\"
-    echo \"  Admin Interface: http://127.0.0.1:\${ADMIN_PORT:-3001} (via Cloudflare Tunnel/Access)\"
-    echo \"  Embed Interface: http://127.0.0.1:\${EMBED_PORT:-3002} (via Cloudflare Tunnel)\"
-    echo \"\"
-    echo \"💾 Data is persisted at: \$DATA_PATH\"
-    # Clean up dangling images on remote machine
-    echo \"🧹 Cleaning up dangling Docker images on remote machine...\"
-    docker image prune -f
-    echo \"✅ Docker cleanup completed\"
-    echo \"\"
-"
+if run_ssh "bash $DEPLOY_PATH/remote-deploy.sh start $RUN_ID"; then
+    REMOTE_LOCK_HELD=false
+else
+    echo "❌ Starting the services failed."
+    exit 1
+fi
 
 echo ""
 echo "✅ Deployment completed successfully!"
