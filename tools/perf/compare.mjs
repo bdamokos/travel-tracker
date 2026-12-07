@@ -41,6 +41,7 @@ export function extractMetrics(result, { browserLoads = ['cold', 'warm'] } = {})
       add(`pi.${mode}.startupCpuSec`, 'pi', true, 's', `${mode}: startup CPU (spawn to settled)`, s.startup?.cpuSec);
       add(`pi.${mode}.peakRssMB`, 'pi', true, 'MB', `${mode}: peak RSS`, s.peakRssMB);
       add(`pi.${mode}.idleRssMB`, 'pi', true, 'MB', `${mode}: idle RSS after traffic`, s.idle?.rssAfterTrafficMB);
+      add(`pi.${mode}.idleFootprintMB`, 'pi', true, 'MB', `${mode}: idle footprint after traffic (RSS + swapped/compressed)`, s.idle?.footprintAfterTrafficMB);
       add(`pi.${mode}.coldStartMs`, 'pi', true, 'ms', `${mode}: cold start to first full page`, s.coldStart?.firstPageMs);
       add(`pi.${mode}.healthMs`, 'pi', false, 'ms', `${mode}: spawn to /api/health 200`, s.coldStart?.healthMs);
       add(`pi.${mode}.idleRssAfterStartupMB`, 'pi', false, 'MB', `${mode}: idle RSS after startup`, s.idle?.rssAfterStartupMB);
@@ -67,7 +68,8 @@ export function extractMetrics(result, { browserLoads = ['cold', 'warm'] } = {})
         add(`browser.${name}.${load}.fcpMs`, 'browser', false, 'ms', `${name} ${load}: FCP`, l.fcpMs);
         add(`browser.${name}.${load}.jsHeapUsedMB`, 'browser', false, 'MB', `${name} ${load}: JS heap after ready`, l.jsHeapUsedMB);
         add(`browser.${name}.${load}.adminToggleMs`, 'browser', false, 'ms', `${name} ${load}: first route toggle`, l.adminToggleMs);
-        add(`data.${name}.${load}.wireDownBytes`, 'data', true, 'B', `${name} ${load}: bytes to browser (wire)`, l.wireDownBytes, 1);
+        add(`data.${name}.${load}.wireDownBytes`, 'data', true, 'B', `${name} ${load}: bytes to browser (wire, until 5 s quiet)`, l.wireDownBytes, 1);
+        add(`data.${name}.${load}.wireDownBytesAtSettle`, 'data', false, 'B', `${name} ${load}: bytes to browser at settle`, l.wireDownBytesAtSettle);
         add(`data.${name}.${load}.wireRequests`, 'data', false, '', `${name} ${load}: requests (wire)`, l.wireRequests);
         add(`data.${name}.${load}.pageFirstPartyEncodedBytes`, 'data', false, 'B', `${name} ${load}: page first-party encoded bytes (CDP)`, l.pageFirstPartyEncodedBytes);
       }
@@ -81,7 +83,9 @@ export function summarize(result) {
     label: result.label,
     createdAt: result.finishedAt || result.startedAt,
     git: result.git,
-    harnessVersion: result.server?.harnessVersion ?? result.browser?.harnessVersion,
+    harnessVersion: result.server?.harnessVersion,
+    browserHarnessVersion: result.browser?.harnessVersion,
+    serverReusedFrom: result.serverReusedFrom,
     serverConfig: result.server?.config,
     browserConfig: result.browser?.config,
     browserVersion: result.browser?.browserVersion,
@@ -103,6 +107,14 @@ export function compare(baseRes, candRes, { target = 0.4, browserLoads = ['cold'
   const cand = extractMetrics(candRes, { browserLoads });
   const rows = [];
   const ratios = { pi: [], browser: [], data: [] };
+  // Idle memory: score the footprint when both sides have it (harness >= 2), otherwise RSS.
+  for (const key of Object.keys(base)) {
+    const m = key.match(/^pi\.(\w+)\.idleFootprintMB$/);
+    if (!m) continue;
+    const rssKey = `pi.${m[1]}.idleRssMB`;
+    if (cand[key] && base[rssKey]) base[rssKey] = { ...base[rssKey], scored: false };
+    else base[key] = { ...base[key], scored: false };
+  }
   for (const [key, b] of Object.entries(base)) {
     const c = cand[key];
     if (!c) continue;
@@ -110,10 +122,11 @@ export function compare(baseRes, candRes, { target = 0.4, browserLoads = ['cold'
     const ratio = (c.median + off) / (b.median + off);
     const change = c.median - b.median;
     const noise = Math.max((b.max ?? b.median) - (b.min ?? b.median), (c.max ?? c.median) - (c.min ?? c.median));
-    const noisy = (b.n > 1 || c.n > 1) && noise >= Math.abs(change);
+    const negligible = Math.abs(ratio - 1) < 0.01;
+    const noisy = !negligible && (b.n > 1 || c.n > 1) && noise >= Math.abs(change);
     const scored = b.scored && (b.dimension !== 'browser' || browserLoads.some(l => key.includes(`.${l}.`)));
     if (scored && Number.isFinite(ratio) && ratio > 0) ratios[b.dimension].push(ratio);
-    rows.push({ key, dimension: b.dimension, scored, label: b.label, b, c, ratio, pct: (ratio - 1) * 100, noisy });
+    rows.push({ key, dimension: b.dimension, scored, label: b.label, b, c, ratio, pct: (ratio - 1) * 100, noisy, negligible });
   }
   const scores = {};
   for (const d of DIMENSIONS) {
@@ -152,7 +165,7 @@ export function renderMarkdown(baseRes, candRes, result, { showAll = false } = {
     lines.push(`### ${d}${showAll ? '' : ' (scored metrics; --all shows diagnostics)'}`, '');
     lines.push('| Metric | Baseline median (min–max) | Candidate median (min–max) | Change | Note |', '|---|---|---|---|---|');
     for (const r of rows) {
-      const note = [r.scored ? '' : 'info', r.noisy ? 'NOISY: run-to-run range >= change' : ''].filter(Boolean).join('; ');
+      const note = [r.scored ? '' : 'info', r.noisy ? 'NOISY: run-to-run range >= change' : '', r.negligible ? 'no change (<1%)' : ''].filter(Boolean).join('; ');
       lines.push(`| ${r.label} | ${fmtSpread(r.b)} | ${fmtSpread(r.c)} | ${r.pct >= 0 ? '+' : ''}${r.pct.toFixed(1)}% | ${note} |`);
     }
     lines.push('');
@@ -161,7 +174,10 @@ export function renderMarkdown(baseRes, candRes, result, { showAll = false } = {
   const notes = [...envNotes(baseRes, 'baseline'), ...envNotes(candRes, 'candidate')];
   const bh = baseRes.server?.harnessVersion ?? baseRes.meta?.harnessVersion;
   const ch = candRes.server?.harnessVersion ?? candRes.meta?.harnessVersion;
-  if (bh != null && ch != null && bh !== ch) notes.push(`WARNING: harness versions differ (${bh} vs ${ch})`);
+  if (bh != null && ch != null && bh !== ch) notes.push(`WARNING: server harness versions differ (${bh} vs ${ch})`);
+  const bbh = baseRes.browser?.harnessVersion ?? baseRes.meta?.browserHarnessVersion;
+  const cbh = candRes.browser?.harnessVersion ?? candRes.meta?.browserHarnessVersion;
+  if (bbh != null && cbh != null && bbh !== cbh) notes.push(`WARNING: browser harness versions differ (${bbh} vs ${cbh}); browser and data scores are not comparable`);
   const bf = JSON.stringify(baseRes.server?.config?.fixture ?? baseRes.meta?.serverConfig?.fixture);
   const cf = JSON.stringify(candRes.server?.config?.fixture ?? candRes.meta?.serverConfig?.fixture);
   if (bf && cf && bf !== cf) notes.push(`WARNING: fixtures differ (${bf} vs ${cf})`);

@@ -35,6 +35,7 @@ const { values } = parseArgs({
     'skip-browser': { type: 'boolean', default: false },
     quick: { type: 'boolean', default: false },
     compare: { type: 'string' },
+    'reuse-server': { type: 'string' },
     out: { type: 'string' }
   }
 });
@@ -77,7 +78,13 @@ const result = await withBenchLock(`${values.label}:run-all`, async () => {
   log(`[app] ${appDir} (build ${buildId})`);
   const primed = await primeData({ appDir, fixtureDataDir: join(values.fixture, 'data'), runDir, runtime: values.runtime, log });
   const out = { tool: 'run-all', label: values.label, startedAt: new Date().toISOString(), git, buildId, priming: primed.info };
-  if (!values['skip-server']) {
+  if (values['reuse-server']) {
+    // Re-score browser changes without re-measuring the server part (same build only).
+    const prev = readJson(resolve(values['reuse-server']));
+    if (prev.buildId !== buildId) throw new Error(`--reuse-server build ${prev.buildId} differs from current build ${buildId}`);
+    out.server = prev.server;
+    out.serverReusedFrom = { label: prev.label, startedAt: prev.startedAt };
+  } else if (!values['skip-server']) {
     out.server = await benchServer({
       label: values.label, runs: Number(values['server-runs'] || runs), visits: Number(values.visits), modes: values.modes.split(','), runtime: values.runtime,
       repoDir, fixtureDir: values.fixture, quick: values.quick, primedDataDir: primed.primedDir, primingInfo: primed.info, runDir, log

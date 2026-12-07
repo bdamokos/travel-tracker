@@ -22,7 +22,8 @@ import { generateFixture, DEFAULT_FIXTURE_DIR } from './fixture.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SHIM_PATH = join(HERE, 'net-shim.mjs');
-export const HARNESS_VERSION = 1;
+// 2: adds idle footprint (RSS + compressed/swapped memory).
+export const HARNESS_VERSION = 2;
 export const ADMIN_HOST = 'localhost';
 export const PUBLIC_HOST = '127.0.0.1';
 
@@ -152,15 +153,17 @@ class CgroupSampler {
       `/sys/fs/cgroup/docker/${containerId}`
     ].find(p => existsSync(join(p, 'cpu.stat'))) || null;
     this.source = this.hostPath ? `host:${this.hostPath}` : 'docker-exec';
+    // `docker exec` runs inside the container's cgroup and costs CPU there: sample it sparingly.
+    if (!this.hostPath) this.intervalMs = Math.max(this.intervalMs, 1000);
   }
   async read() {
     let text;
     if (this.hostPath) {
       const f = name => { try { return readFileSync(join(this.hostPath, name), 'utf8'); } catch { return ''; } };
-      text = `${f('cpu.stat')}\n__mem ${f('memory.current')}\n__peak ${f('memory.peak')}\n${f('memory.stat')}`;
+      text = `${f('cpu.stat')}\n__mem ${f('memory.current')}\n__peak ${f('memory.peak')}\n__swap ${f('memory.swap.current')}\n${f('memory.stat')}`;
     } else {
       text = await execFileText('docker', ['exec', this.id, 'sh', '-c',
-        'cat /sys/fs/cgroup/cpu.stat; echo "__mem $(cat /sys/fs/cgroup/memory.current)"; echo "__peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null)"; cat /sys/fs/cgroup/memory.stat']);
+        'cat /sys/fs/cgroup/cpu.stat; echo "__mem $(cat /sys/fs/cgroup/memory.current)"; echo "__peak $(cat /sys/fs/cgroup/memory.peak 2>/dev/null)"; echo "__swap $(cat /sys/fs/cgroup/memory.swap.current 2>/dev/null)"; cat /sys/fs/cgroup/memory.stat']);
     }
     const get = key => { const m = text.match(new RegExp(`^${key}\\s+(\\d+)`, 'm')); return m ? Number(m[1]) : null; };
     return {
@@ -168,7 +171,8 @@ class CgroupSampler {
       cpuSec: (get('usage_usec') ?? 0) / 1e6,
       memCurrentKB: (get('__mem') ?? 0) / 1024,
       memPeakKB: (get('__peak') ?? 0) / 1024,
-      rssKB: ((get('anon') ?? 0) + (get('kernel') ?? 0)) / 1024
+      rssKB: ((get('anon') ?? 0) + (get('kernel') ?? 0)) / 1024,
+      swapKB: (get('__swap') ?? 0) / 1024
     };
   }
   start() {
@@ -188,6 +192,7 @@ class CgroupSampler {
   cpuAt(t) { let best = null; for (const s of this.samples) if (s.t <= t) best = s; else break; return best ? best.cpuSec : 0; }
   peakRssKB(fromT = 0, toT = Infinity) { let p = 0; for (const s of this.samples) if (s.t >= fromT && s.t <= toT) p = Math.max(p, s.rssKB); return p; }
   avgRssKB(fromT, toT) { const s = this.samples.filter(x => x.t >= fromT && x.t <= toT); return s.length ? s.reduce((a, x) => a + x.rssKB, 0) / s.length : null; }
+  async footprintKB() { const s = await this.read(); return s.rssKB + s.swapKB; }
   cgroupPeakKB() { return this.samples.reduce((a, s) => Math.max(a, s.memPeakKB || s.memCurrentKB || 0), 0); }
   series(stepMs = 250) {
     const out = []; let nextT = -Infinity;
@@ -366,6 +371,16 @@ function summarizeRequests(all) {
 // ---------------------------------------------------------------------------------------------
 // One measured server lifecycle
 
+/** Median of three footprint readings 1 s apart (MB). */
+async function footprintMB(server) {
+  const vals = [];
+  for (let i = 0; i < 3; i++) {
+    try { vals.push(await server.sampler.footprintKB()); } catch { /* ignore */ }
+    if (i < 2) await sleep(1000);
+  }
+  return vals.length ? median(vals) / 1024 : null;
+}
+
 async function measureOnce({ appDir, baseDataDir, manifest, mode, cfg, runDir, runIndex, log }) {
   const dataDir = prepareData(baseDataDir, join(runDir, `data-${mode}-${runIndex}`));
   const server = await startServer({ appDir, dataDir, mode, runtime: cfg.runtime, prefetch: cfg.prefetch, runDir, docker: cfg.docker, latencyMs: cfg.stubLatencyMs });
@@ -400,7 +415,7 @@ async function measureOnce({ appDir, baseDataDir, manifest, mode, cfg, runDir, r
     // Idle after startup.
     await sleep(cfg.idleSettleMs);
     const tIdle0 = nowMs() - server.spawnAt;
-    result.idle = { rssAfterStartupMB: round(server.sampler.avgRssKB(tIdle0 - 5000, tIdle0) / 1024) };
+    result.idle = { rssAfterStartupMB: round(server.sampler.avgRssKB(tIdle0 - 5000, tIdle0) / 1024), footprintAfterStartupMB: round(await footprintMB(server)) };
     const cpuIdle0 = (await server.sampler.snapshot()).cpuSec;
     await sleep(cfg.idleCpuWindowMs);
     const cpuIdle1 = (await server.sampler.snapshot()).cpuSec;
@@ -435,6 +450,7 @@ async function measureOnce({ appDir, baseDataDir, manifest, mode, cfg, runDir, r
     await sleep(cfg.idleSettleMs);
     const tIdle2 = nowMs() - server.spawnAt;
     result.idle.rssAfterTrafficMB = round(server.sampler.avgRssKB(tIdle2 - 5000, tIdle2) / 1024);
+    result.idle.footprintAfterTrafficMB = round(await footprintMB(server));
     result.peakRssMB = round(server.sampler.peakRssKB() / 1024);
     result.rssSeries = server.sampler.series(cfg.seriesStepMs);
     result.server = { kind: server.kind, runtime: server.runtime, ...(server.cgroupSource ? { cgroupSource: server.cgroupSource } : {}), sampler: server.sampler.useProc ? '/proc' : (server.kind === 'docker' ? 'cgroup' : 'ps') };

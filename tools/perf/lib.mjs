@@ -250,6 +250,29 @@ export class TreeSampler {
     await this.loop;
   }
   last() { return this.samples[this.samples.length - 1]; }
+  /**
+   * Memory the tree really holds, including pages the OS compressed or swapped out (RSS alone drops
+   * under memory pressure): macOS `footprint` (phys_footprint), Linux VmRSS + VmSwap.
+   */
+  async footprintKB() {
+    const procs = this.useProc ? linuxProcSnapshot(this.rootPid) : await psSnapshot(this.rootPid);
+    let total = 0;
+    for (const p of procs) {
+      if (this.useProc) {
+        try {
+          const status = readFileSync(`/proc/${p.pid}/status`, 'utf8');
+          total += Number((status.match(/VmRSS:\s+(\d+)/) || [0, 0])[1]) + Number((status.match(/VmSwap:\s+(\d+)/) || [0, 0])[1]);
+        } catch { /* gone */ }
+      } else {
+        try {
+          const text = await execFileText('footprint', ['-p', String(p.pid)]);
+          const m = text.match(/Footprint:\s+([\d.]+)\s+(B|KB|MB|GB)/);
+          if (m) total += Number(m[1]) * { B: 1 / 1024, KB: 1, MB: 1024, GB: 1048576 }[m[2]];
+        } catch { total += p.rssKB; }
+      }
+    }
+    return total;
+  }
   cpuAt(t) {
     let best = null;
     for (const s of this.samples) if (s.t <= t) best = s; else break;

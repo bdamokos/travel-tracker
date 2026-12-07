@@ -16,11 +16,14 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { SCRATCH_ROOT, hostInfo, httpGet, median, nowMs, readJson, round, sleep, spread, withBenchLock, resetAgents } from './lib.mjs';
 import { DEFAULT_FIXTURE_DIR, generateFixture } from './fixture.mjs';
-import { ADMIN_HOST, HARNESS_VERSION, PUBLIC_HOST, prepareApp, prepareData, primeData, startServer, waitForHealth } from './bench-server.mjs';
+import { ADMIN_HOST, PUBLIC_HOST, prepareApp, prepareData, primeData, startServer, waitForHealth } from './bench-server.mjs';
 
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH && existsSync(join(SCRATCH_ROOT, 'ms-playwright'))) {
   process.env.PLAYWRIGHT_BROWSERS_PATH = join(SCRATCH_ROOT, 'ms-playwright');
 }
+
+// 2: data metric counts until the wire is quiet for 5 s after settling (was: bytes at settle).
+export const BROWSER_HARNESS_VERSION = 2;
 
 // ---------------------------------------------------------------------------------------------
 // Shaping + counting TCP proxy
@@ -267,6 +270,13 @@ async function loadOnce({ page, cdp, url, proxy, scenario, cfg }) {
   }).catch(error => ({ error: String(error) }));
   await cdp.send('HeapProfiler.collectGarbage').catch(() => {});
   const heap = await cdp.send('Runtime.getHeapUsage').catch(() => null);
+  // Bytes at "settled" depend on when background traffic (service-worker install and offline
+  // warm-up) happens to pause; the data metric therefore keeps counting until the wire has been
+  // quiet for `drainQuietMs` (max `drainMaxMs`), i.e. every byte the visit causes.
+  const atSettle = { downBytes: proxy.stats.downBytes, requests: proxy.stats.requests.length };
+  const drainStart = nowMs();
+  while (nowMs() - proxy.stats.lastActivity < cfg.drainQuietMs && nowMs() - drainStart < cfg.drainMaxMs) await sleep(100);
+  const drainTimedOut = nowMs() - proxy.stats.lastActivity < cfg.drainQuietMs;
 
   cdp.off('Network.requestWillBeSent', onReq);
   cdp.off('Network.responseReceived', onResp);
@@ -307,7 +317,16 @@ async function loadOnce({ page, cdp, url, proxy, scenario, cfg }) {
     jsHeapUsedMB: heap ? round(heap.usedSize / 1048576, 2) : null,
     swControlled: m.swControlled,
     adminToggleMs: interaction ? round(interaction.toggleMs) : null,
-    wire: { downBytes: proxy.stats.downBytes, upBytes: proxy.stats.upBytes, connections: proxy.stats.connections, requests: proxy.stats.requests.length },
+    wire: {
+      downBytes: proxy.stats.downBytes,
+      upBytes: proxy.stats.upBytes,
+      connections: proxy.stats.connections,
+      requests: proxy.stats.requests.length,
+      downBytesAtSettle: atSettle.downBytes,
+      requestsAtSettle: atSettle.requests,
+      drainMs: round(nowMs() - drainStart),
+      drainTimedOut
+    },
     wireRequests: proxy.stats.requests.map(r => `${r.method} ${r.path.length > 160 ? `${r.path.slice(0, 160)}…` : r.path}`),
     page: { requests: requestCount, firstPartyEncodedBytes: firstPartyBytes, byType: resources },
     consoleErrors: consoleErrors.slice(0, 10)
@@ -340,6 +359,8 @@ function summarizeLoads(loads) {
   out.wireDownBytes = spread(loads.map(l => l.wire.downBytes));
   out.wireUpBytes = spread(loads.map(l => l.wire.upBytes));
   out.wireRequests = spread(loads.map(l => l.wire.requests));
+  out.wireDownBytesAtSettle = spread(loads.map(l => l.wire.downBytesAtSettle));
+  out.drainTimeouts = loads.filter(l => l.wire.drainTimedOut).length;
   out.pageRequests = spread(loads.map(l => l.page.requests));
   out.pageFirstPartyEncodedBytes = spread(loads.map(l => l.page.firstPartyEncodedBytes));
   out.timeouts = loads.filter(l => l.timedOut).length;
@@ -350,7 +371,7 @@ function summarizeLoads(loads) {
 export async function benchBrowser(opts) {
   const cfg = {
     label: 'unlabelled', runs: 3, scenarios: ['embed', 'map', 'maps', 'admin'], cpuThrottle: 4, downMbps: 20, upMbps: 5, rttMs: 40,
-    timeoutMs: 180_000, repoDir: process.cwd(), fixtureDir: DEFAULT_FIXTURE_DIR, url: null, runtime: 'bun', stubLatencyMs: 100, ...opts
+    timeoutMs: 180_000, drainQuietMs: 5000, drainMaxMs: 90_000, repoDir: process.cwd(), fixtureDir: DEFAULT_FIXTURE_DIR, url: null, runtime: 'bun', stubLatencyMs: 100, ...opts
   };
   const log = cfg.log || (m => console.error(m));
   const { chromium } = await import('playwright');
@@ -399,11 +420,11 @@ export async function benchBrowser(opts) {
     browser = await chromium.launch({ ...launchOptions, channel });
   }
   const result = {
-    tool: 'bench-browser', harnessVersion: HARNESS_VERSION, label: cfg.label, startedAt: new Date().toISOString(), buildId,
+    tool: 'bench-browser', harnessVersion: BROWSER_HARNESS_VERSION, label: cfg.label, startedAt: new Date().toISOString(), buildId,
     browserVersion: browser.version(),
     browserChannel: channel,
     host: { before: hostInfo() },
-    config: { runs: cfg.runs, scenarios: cfg.scenarios, cpuThrottle: cfg.cpuThrottle, downMbps: cfg.downMbps, upMbps: cfg.upMbps, rttMs: cfg.rttMs, url: cfg.url, runtime: cfg.runtime, fixture: { version: manifest.fixtureVersion, seed: manifest.seed, scale: manifest.scale } },
+    config: { runs: cfg.runs, scenarios: cfg.scenarios, drainQuietMs: cfg.drainQuietMs, drainMaxMs: cfg.drainMaxMs, cpuThrottle: cfg.cpuThrottle, downMbps: cfg.downMbps, upMbps: cfg.upMbps, rttMs: cfg.rttMs, url: cfg.url, runtime: cfg.runtime, fixture: { version: manifest.fixtureVersion, seed: manifest.seed, scale: manifest.scale } },
     scenarios: {}
   };
   try {
