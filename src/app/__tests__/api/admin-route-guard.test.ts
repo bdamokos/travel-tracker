@@ -7,7 +7,7 @@
  * must be listed in PUBLIC_HANDLERS with a reason.
  */
 
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'fs';
+import { mkdtempSync, readdirSync, rmSync, statSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, relative, sep } from 'path';
 import { NextRequest } from 'next/server';
@@ -73,13 +73,17 @@ function concreteUrl(routePath: string): string {
   return `http://public.example.test${path}?id=probe`;
 }
 
+/** HTTP handlers a module really exports, whatever the export form (declaration, export list, re-export). */
+function handlerMethodsOf(mod: Record<string, unknown>): HttpMethod[] {
+  return HTTP_METHODS.filter(method => typeof mod[method] === 'function');
+}
+
 const routeFiles = findRouteFiles(ROUTE_ROOT).sort();
 const cases = routeFiles.flatMap(file => {
   const routePath = routePathOf(file);
-  const source = readFileSync(file, 'utf8');
-  return HTTP_METHODS.filter(method =>
-    new RegExp(`export\\s+(async\\s+)?function\\s+${method}\\b|export\\s+const\\s+${method}\\b`).test(source)
-  ).map(method => ({ key: `${method} ${routePath}`, method, routePath, file }));
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const mod = require(file) as Record<string, unknown>;
+  return handlerMethodsOf(mod).map(method => ({ key: `${method} ${routePath}`, method, routePath, file }));
 });
 
 const failureMessage = (key: string): string =>
@@ -100,6 +104,12 @@ describe('admin route guard', () => {
 
   it('discovers route handlers', () => {
     expect(cases.length).toBeGreaterThan(30);
+  });
+
+  it('discovers handlers exported through export lists and re-exports', () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const mod = require('../fixtures/route-export-forms/exportList') as Record<string, unknown>;
+    expect(handlerMethodsOf(mod)).toEqual(['GET', 'PATCH', 'DELETE']);
   });
 
   it('keeps PUBLIC_HANDLERS free of stale entries and missing reasons', () => {
