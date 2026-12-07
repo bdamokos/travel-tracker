@@ -114,8 +114,10 @@ to `DEPLOY_PATH` and calls `remote-deploy.sh`, which uses Docker Compose v2 (`do
 project name is Compose's default (the `DEPLOY_PATH` folder name, or `COMPOSE_PROJECT_NAME` in
 `.env`); the `travel-data` volume is named after it, so keep it stable. Each deploy pins the image by
 digest: the running one is recorded in `DEPLOY_PATH/.deployed-image`, the one before it in
-`.deployed-image.previous`. A deploy records its target in `.deployed-image.pending` and only
-promotes it after the services start, so a failed deploy never changes the rollback target. The data
+`.deployed-image.previous`. Each run holds the lock directory `DEPLOY_PATH/.deploy.lock` (with its
+run ID and target) from `prepare` to `start` and only promotes the target after the services start,
+so a failed deploy never changes the rollback target and overlapping deploys are refused. A failed
+run releases the lock; if a crash leaves it behind, remove the directory once no deploy is running. The data
 directory is backed up to `~/.local/state/travel-tracker/backups` while the services are stopped.
 `restore.sh` stops and restarts the services through `remote-deploy.sh` on the recorded image. Do not
 keep a separate hand-edited compose file on the host; change `docker-compose.prod.yml` instead.

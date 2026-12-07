@@ -54,8 +54,17 @@ SSH_OPTS=(
     -o ServerAliveCountMax=5
 )
 
-# Clean up SSH control socket on exit
+# Run ID for the host-side deploy lock (remote-deploy.sh); released on exit if the run fails
+RUN_ID="$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"
+REMOTE_LOCK_HELD=false
+
+# Release the host-side deploy lock after a failed run, then clean up the SSH control socket
 cleanup_ssh() {
+    if [ "$REMOTE_LOCK_HELD" = true ]; then
+        echo "🔓 Releasing the deploy lock on the Pi after the failed run..."
+        ssh "${SSH_OPTS[@]}" "$PI_USER@$PI_HOST" "bash $DEPLOY_PATH/remote-deploy.sh release $RUN_ID" \
+            || echo "⚠️  Could not release $DEPLOY_PATH/.deploy.lock; remove it once no deploy is running."
+    fi
     if [ -n "${PI_HOST:-}" ] && [ -S "$SSH_CONTROL_PATH" ]; then
         ssh -O exit -o ControlPath="$SSH_CONTROL_PATH" "$PI_USER@$PI_HOST" 2>/dev/null || true
     fi
@@ -214,10 +223,13 @@ run_scp docker-compose.prod.yml remote-deploy.sh .env "$PI_USER@$PI_HOST:$DEPLOY
 # Resolve the image digest and stop the running services on the Pi
 echo "🔄 Running deployment on Pi..."
 if [ "$ROLLBACK" = true ]; then
-    run_ssh "bash $DEPLOY_PATH/remote-deploy.sh prepare rollback"
+    PREPARE_MODE=rollback
 else
-    run_ssh "bash $DEPLOY_PATH/remote-deploy.sh prepare latest"
+    PREPARE_MODE=latest
 fi
+# prepare releases its own lock when it fails, so mark it held only after it succeeds
+run_ssh "bash $DEPLOY_PATH/remote-deploy.sh prepare $PREPARE_MODE $RUN_ID"
+REMOTE_LOCK_HELD=true
 
 # Create local backup of remote data directory
 echo "💾 Creating local backup of remote data directory..."
@@ -286,7 +298,12 @@ if ! ls -1t "$LOCAL_BACKUP_DIR"; then
 fi
 
 # Restart services after local backup
-run_ssh "bash $DEPLOY_PATH/remote-deploy.sh start"
+if run_ssh "bash $DEPLOY_PATH/remote-deploy.sh start $RUN_ID"; then
+    REMOTE_LOCK_HELD=false
+else
+    echo "❌ Starting the services failed."
+    exit 1
+fi
 
 echo ""
 echo "✅ Deployment completed successfully!"

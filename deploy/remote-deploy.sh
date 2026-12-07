@@ -8,15 +8,18 @@
 # COMPOSE_PROJECT_NAME from .env), as before: the data volume is named after the project, so
 # forcing a name would start existing installs on an empty volume.
 #
-# Image records: `prepare` writes the target to .deployed-image.pending; only a successful `start`
-# promotes it to .deployed-image and moves the image it replaces to .deployed-image.previous, so a
-# deploy that fails before startup never changes the rollback target.
+# One deploy at a time: `prepare` takes the lock directory .deploy.lock (atomic mkdir) for its run ID
+# and keeps the target digest inside it; `start` with the same run ID starts that image, and only
+# then promotes it to .deployed-image and moves the image it replaces to .deployed-image.previous.
+# A deploy that fails before startup never changes the rollback target, and an overlapping deploy or
+# rollback cannot start another run's image. deploy.sh releases the lock if its run fails.
 #
 # USAGE (from deploy.sh or restore.sh, in DEPLOY_PATH):
-#   remote-deploy.sh prepare [latest|rollback]  resolve and pull the target digest, stop the services
-#   remote-deploy.sh start                       start the prepared image and record it as deployed
-#   remote-deploy.sh stop                        stop the services
-#   remote-deploy.sh restart                     start the recorded deployed image (no history change)
+#   remote-deploy.sh prepare latest|rollback RUN  lock, resolve and pull the target digest, stop the services
+#   remote-deploy.sh start RUN                     start the prepared image, record it, release the lock
+#   remote-deploy.sh release RUN                   release the lock after a failed run
+#   remote-deploy.sh stop                          stop the services (refused during a deploy)
+#   remote-deploy.sh restart                       start the recorded deployed image (no history change)
 #   remote-deploy.sh data-path                   print the resolved data directory
 #   remote-deploy.sh logs                        follow service logs
 # ==============================================================================
@@ -63,6 +66,34 @@ recorded_image() {
     cat "$1" 2>/dev/null || true
 }
 
+LOCK_DIR=.deploy.lock
+
+fail() {
+    echo "❌ $*" >&2
+    exit 1
+}
+
+lock_owner() {
+    recorded_image "$LOCK_DIR/run"
+}
+
+acquire_lock() {
+    [ -n "$1" ] || fail "A run ID is required (deploy.sh passes one)."
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        fail "Another deploy (run $(lock_owner), since $(recorded_image "$LOCK_DIR/since")) holds $PWD/$LOCK_DIR. If none is running, remove that directory and retry."
+    fi
+    printf '%s\n' "$1" > "$LOCK_DIR/run"
+    date '+%Y-%m-%d %H:%M:%S %Z' > "$LOCK_DIR/since"
+}
+
+require_lock() {
+    [ -n "$1" ] && [ "$(lock_owner)" = "$1" ] || fail "Run $1 does not hold $PWD/$LOCK_DIR; another deploy may have taken over. Nothing was started."
+}
+
+refuse_during_deploy() {
+    [ ! -d "$LOCK_DIR" ] || fail "A deploy (run $(lock_owner)) is in progress ($PWD/$LOCK_DIR); retry after it finishes."
+}
+
 resolve_latest_digest() {
     # Command substitution does not inherit errexit: without the explicit return a failed pull
     # would go on to inspect a stale cached tag and deploy the old release.
@@ -73,6 +104,9 @@ resolve_latest_digest() {
 
 case "${1:-}" in
     prepare)
+        acquire_lock "${3:-}"
+        # Release the lock if preparation fails; deploy.sh releases it for later failures.
+        trap '[ $? -eq 0 ] || rm -rf "$LOCK_DIR"' EXIT
         mkdir -p "$DATA_PATH"
         current=$(recorded_image .deployed-image)
         previous=$(recorded_image .deployed-image.previous)
@@ -92,22 +126,20 @@ case "${1:-}" in
         fi
         echo "📌 Target image: $target"
         docker pull "$target" >/dev/null
-        printf '%s\n' "$target" > .deployed-image.pending
+        printf '%s\n' "$target" > "$LOCK_DIR/image"
         stop_services "$current"
         ;;
     start)
-        target=$(recorded_image .deployed-image.pending)
-        if [ -z "$target" ]; then
-            echo "❌ No image in .deployed-image.pending; run prepare first." >&2
-            exit 1
-        fi
+        require_lock "${2:-}"
+        target=$(recorded_image "$LOCK_DIR/image")
+        [ -n "$target" ] || fail "No prepared image in $LOCK_DIR; run prepare first."
         start_services "$target"
         current=$(recorded_image .deployed-image)
         if [ -n "$current" ] && [ "$current" != "$target" ]; then
             printf '%s\n' "$current" > .deployed-image.previous
         fi
         printf '%s\n' "$target" > .deployed-image
-        rm -f .deployed-image.pending
+        rm -rf "$LOCK_DIR"
         echo ""
         echo "🌐 Admin Interface: http://127.0.0.1:${ADMIN_PORT:-3001} (via Cloudflare Tunnel/Access)"
         echo "🌐 Embed Interface: http://127.0.0.1:${EMBED_PORT:-3002} (via Cloudflare Tunnel)"
@@ -115,10 +147,17 @@ case "${1:-}" in
         echo "🧹 Cleaning up dangling Docker images..."
         docker image prune -f >/dev/null
         ;;
+    release)
+        if [ -n "${2:-}" ] && [ "$(lock_owner)" = "$2" ]; then
+            rm -rf "$LOCK_DIR"
+        fi
+        ;;
     stop)
+        refuse_during_deploy
         stop_services "$(recorded_image .deployed-image)"
         ;;
     restart)
+        refuse_during_deploy
         target=$(recorded_image .deployed-image)
         if [ -z "$target" ]; then
             echo "❌ No image recorded in .deployed-image; deploy with deploy.sh first." >&2
@@ -133,7 +172,7 @@ case "${1:-}" in
         TRAVEL_TRACKER_IMAGE=$(recorded_image .deployed-image) compose logs -f
         ;;
     *)
-        echo "Usage: $0 prepare [latest|rollback] | start | stop | restart | data-path | logs" >&2
+        echo "Usage: $0 prepare latest|rollback RUN | start RUN | release RUN | stop | restart | data-path | logs" >&2
         exit 2
         ;;
 esac
