@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useId, useState } from 'react';
+import React, { useId, useRef, useState } from 'react';
 import { Expense, ExpenseType } from '@/app/types';
 import TravelItemSelector from './TravelItemSelector';
 import MultiRouteLinkManager from './MultiRouteLinkManager';
@@ -49,6 +49,7 @@ export default function ExpenseInlineEditor({
   // Load existing links for this expense
   const {
     isLoading: linksLoading,
+    hadLinks,
     error: linksLoadError,
     singleLink: selectedTravelLinkInfo,
     multiLinks,
@@ -59,6 +60,8 @@ export default function ExpenseInlineEditor({
   } = useLoadExpenseLinks(expense.id, tripId);
 
   const isSubmitting = linkSaving || linksLoading;
+  // Set only by explicit user actions; selector load-failure resets must not count as removals.
+  const userClearedLinksRef = useRef(false);
 
   const isCashSourceExpense = isCashSource(expense);
   const isCashAllocationExpense = isCashAllocation(expense);
@@ -106,14 +109,20 @@ export default function ExpenseInlineEditor({
     try {
       // Save expense links first if needed
       // InPlaceEditor's onSave doesn't handle links, so we always save via hook
+      const hasLinksToKeep = useMultiLink ? multiLinks.length > 0 : Boolean(selectedTravelLinkInfo);
+      // Snapshot before awaiting: link controls stay usable while the save runs.
+      const userClearedLinks = userClearedLinksRef.current;
       if (formData.id && tripId) {
         const linksToSave = useMultiLink ? multiLinks : selectedTravelLinkInfo;
+        const hasLinks = Array.isArray(linksToSave) ? linksToSave.length > 0 : Boolean(linksToSave);
+        const userRemovedLinks = userClearedLinks && !hasLinks;
+        const removedAllLinks = userRemovedLinks && !linksLoading && hadLinks;
 
-        if (linksToSave && (Array.isArray(linksToSave) ? linksToSave.length > 0 : true)) {
+        if (hasLinks || removedAllLinks) {
           const result = await saveLinks({
             expenseId: formData.id,
             tripId,
-            links: linksToSave
+            links: hasLinks ? linksToSave : []
           });
           if (!result.success) {
             // Show the specific error returned from the save operation
@@ -128,7 +137,11 @@ export default function ExpenseInlineEditor({
       setFormError(null);
 
       // Save the expense data (links already saved above)
-      onSave(formData);
+      // A cleared link must also drop the legacy reference, or the GET endpoint rebuilds the link from it
+      const savedExpense = userClearedLinks && !hasLinksToKeep
+        ? { ...formData, travelReference: undefined }
+        : formData;
+      onSave(savedExpense);
     } catch (error) {
       console.error('Error saving expense:', error);
       setFormError(error instanceof Error ? error.message : 'Failed to save expense');
@@ -310,8 +323,10 @@ export default function ExpenseInlineEditor({
               onChange={(e) => {
                 setUseMultiLink(e.target.checked);
                 if (e.target.checked) {
+                  if (selectedTravelLinkInfo) userClearedLinksRef.current = true;
                   setSelectedTravelLinkInfo(undefined);
                 } else {
+                  if (multiLinks.length > 0) userClearedLinksRef.current = true;
                   setMultiLinks([]);
                 }
               }}
@@ -330,7 +345,11 @@ export default function ExpenseInlineEditor({
               expenseCurrency={formData.currency || currency}
               transactionDate={formData.date}
               initialLinks={multiLinks}
-              onLinksChange={setMultiLinks}
+              onLinksChange={(links) => {
+                if (links.length === 0 && multiLinks.length > 0) userClearedLinksRef.current = true;
+                if (links.length > 0) userClearedLinksRef.current = false;
+                setMultiLinks(links);
+              }}
               className="mt-2"
             />
           ) : (
@@ -340,8 +359,13 @@ export default function ExpenseInlineEditor({
               travelLookup={travelLookup}
               transactionDate={formData.date}
               initialValue={selectedTravelLinkInfo}
+              // useLoadExpenseLinks is the source of truth; the selector's own SWR cache can still hold a removed link.
+              loadExistingLink={false}
+              onUserClear={() => { userClearedLinksRef.current = true; }}
               onReferenceChange={(travelLinkInfo) => {
                 setSelectedTravelLinkInfo(travelLinkInfo);
+                if (travelLinkInfo) userClearedLinksRef.current = false;
+                if (!travelLinkInfo && !userClearedLinksRef.current) return;
                 setFormData(prev => ({
                   ...prev,
                   travelReference: travelLinkInfo ? {

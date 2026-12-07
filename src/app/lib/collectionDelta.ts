@@ -61,7 +61,22 @@ export const createCollectionDelta = <T extends EntityWithId>(
 
   const delta: CollectionDelta<T> = {};
   if (added.length > 0) delta.added = cloneSerializable(added);
-  if (updated.length > 0) delta.updated = cloneSerializable(updated);
+  if (updated.length > 0) {
+    delta.updated = cloneSerializable(updated).map((item) => {
+      const previousItem = previousMap.get(item.id) as Record<string, unknown>;
+      const next: Record<string, unknown> = { ...item };
+      // JSON drops undefined, so a removed field is sent as null and deleted on apply
+      for (const key of Object.keys(previousItem)) {
+        if (previousItem[key] !== undefined && previousItem[key] !== null && next[key] === undefined) {
+          next[key] = null;
+        } else if (previousItem[key] === null && next[key] === null) {
+          // An unchanged stored null is not a removal; omit it so apply keeps it.
+          delete next[key];
+        }
+      }
+      return next as typeof item;
+    });
+  }
   if (removedIds.length > 0) delta.removedIds = removedIds;
   if (orderChanged) delta.order = currentOrder;
 
@@ -114,10 +129,14 @@ export const applyCollectionDelta = <T extends EntityWithId>(
       }
 
       const next = cloneSerializable(candidate);
-      merged[existingIndex] = {
-        ...merged[existingIndex],
-        ...next
-      } as T;
+      const combined: Record<string, unknown> = { ...merged[existingIndex], ...next };
+      // Only a null sent in this delta clears a field; nulls already stored stay as they are.
+      for (const [key, value] of Object.entries(next as Record<string, unknown>)) {
+        if (key !== 'id' && value === null) {
+          delete combined[key];
+        }
+      }
+      merged[existingIndex] = combined as T;
     }
   }
 

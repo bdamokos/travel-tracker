@@ -167,4 +167,47 @@ describe('costDataDelta', () => {
     expect(merged.tripEndDate).toBeInstanceOf(Date);
     expect(merged.expenses[0].date).toBeInstanceOf(Date);
   });
+
+  it('persists a removed optional expense field through a JSON round trip', () => {
+    const withRef: Expense = {
+      ...buildExpense('expense-1', 10),
+      travelReference: { type: 'route', routeId: 'route-1', description: 'A to B' }
+    };
+    const previous = { ...buildCostData(), expenses: [withRef] };
+    const { travelReference: _removed, ...withoutRef } = withRef;
+    void _removed;
+    const current = { ...buildCostData(), expenses: [withoutRef as Expense] };
+
+    const delta = createCostDataDelta(previous, current);
+    const wire = JSON.parse(JSON.stringify(delta)) as CostDataDelta;
+    const merged = applyCostDataDelta(previous, wire);
+
+    expect(merged.expenses[0]).not.toHaveProperty('travelReference');
+    expect(merged.expenses[0].amount).toBe(10);
+  });
+});
+
+describe('collection delta null semantics', () => {
+  it('clears only fields sent as null in this delta and keeps nulls already stored', async () => {
+    const { applyCollectionDelta } = await import('@/app/lib/collectionDelta');
+    type Item = { id: string; note?: string | null; memo?: string | null; amount: number };
+    const existing: Item[] = [{ id: 'a', note: 'keep me?', memo: null, amount: 1 }];
+    const merged = applyCollectionDelta<Item>(existing, { updated: [{ id: 'a', note: null, amount: 2 } as Item] });
+    expect(merged[0]).not.toHaveProperty('note');
+    expect(merged[0].memo).toBeNull();
+    expect(merged[0].amount).toBe(2);
+  });
+});
+
+describe('collection delta producer and unchanged nulls', () => {
+  it('keeps a stored null that did not change when another field is updated', async () => {
+    const { applyCollectionDelta, createCollectionDelta } = await import('@/app/lib/collectionDelta');
+    type Item = { id: string; memo?: string | null; amount: number };
+    const before: Item[] = [{ id: 'a', memo: null, amount: 1 }];
+    const after: Item[] = [{ id: 'a', memo: null, amount: 2 }];
+    const delta = JSON.parse(JSON.stringify(createCollectionDelta<Item>(before, after)));
+    const merged = applyCollectionDelta<Item>(before, delta);
+    expect(merged[0].memo).toBeNull();
+    expect(merged[0].amount).toBe(2);
+  });
 });

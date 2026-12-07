@@ -97,6 +97,8 @@ interface TravelItemSelectorProps {
   transactionDates?: Array<Date | string | null>;
   showMostLikelyQuickLink?: boolean;
   loadExistingLink?: boolean;
+  /** Fired before `onReferenceChange(undefined)` when the user (not a load failure) clears the link. */
+  onUserClear?: () => void;
 }
 
 export default function TravelItemSelector({
@@ -108,7 +110,8 @@ export default function TravelItemSelector({
   transactionDate,
   transactionDates,
   showMostLikelyQuickLink = false,
-  loadExistingLink = true
+  loadExistingLink = true,
+  onUserClear
 }: TravelItemSelectorProps) {
   const [travelItems, setTravelItems] = useState<TravelItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -613,6 +616,7 @@ export default function TravelItemSelector({
 
   const updateReference = (type: string, itemId: string, desc: string) => {
     if (!type || !itemId) {
+      onUserClear?.();
       onReferenceChangeRef.current(undefined);
       return;
     }
@@ -653,6 +657,7 @@ export default function TravelItemSelector({
     setSelectedType('');
     setSelectedItem('');
     setDescription('');
+    onUserClear?.();
     onReferenceChangeRef.current(undefined);
   };
 
