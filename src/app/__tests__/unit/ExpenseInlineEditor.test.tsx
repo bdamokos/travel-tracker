@@ -26,6 +26,12 @@ jest.mock('@/app/admin/components/TravelItemSelector', () => ({
       >
         Clear selector
       </button>
+      <button
+        type="button"
+        onClick={() => onReferenceChange({ id: 'route-9', type: 'route', name: 'New route' })}
+      >
+        Pick replacement
+      </button>
       <button type="button" onClick={() => onReferenceChange(undefined)}>
         Simulate load failure reset
       </button>
@@ -233,5 +239,26 @@ describe('ExpenseInlineEditor link removal', () => {
     await waitFor(() => expect(onSave).toHaveBeenCalled());
     expect(linkWrites(fetchMock)).toHaveLength(1);
     expect(onSave.mock.calls[0][0].travelReference).toBeUndefined();
+  });
+
+  it('does not remove a replacement link when the selector later resets after a failed load', async () => {
+    const fetchMock = mockFetch([
+      { expenseId: 'expense-1', travelItemId: 'route-1', travelItemName: 'A to B', travelItemType: 'route' }
+    ]);
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const onSave = renderEditor();
+
+    const save = screen.getByRole('button', { name: 'Save' });
+    await screen.findByText('Linked: A to B');
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Clear selector' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Pick replacement' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Simulate load failure reset' }));
+    fireEvent.click(save);
+
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    linkWrites(fetchMock).forEach(([, init]) => {
+      expect(JSON.parse((init as RequestInit).body as string).links).not.toEqual([]);
+    });
   });
 });

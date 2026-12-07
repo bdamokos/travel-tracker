@@ -345,6 +345,7 @@ export default function ExpenseInlineEditor({
               initialLinks={multiLinks}
               onLinksChange={(links) => {
                 if (links.length === 0 && multiLinks.length > 0) userClearedLinksRef.current = true;
+                if (links.length > 0) userClearedLinksRef.current = false;
                 setMultiLinks(links);
               }}
               className="mt-2"
@@ -359,6 +360,7 @@ export default function ExpenseInlineEditor({
               onUserClear={() => { userClearedLinksRef.current = true; }}
               onReferenceChange={(travelLinkInfo) => {
                 setSelectedTravelLinkInfo(travelLinkInfo);
+                if (travelLinkInfo) userClearedLinksRef.current = false;
                 if (!travelLinkInfo && !userClearedLinksRef.current) return;
                 setFormData(prev => ({
                   ...prev,

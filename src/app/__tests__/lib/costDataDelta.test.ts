@@ -167,4 +167,22 @@ describe('costDataDelta', () => {
     expect(merged.tripEndDate).toBeInstanceOf(Date);
     expect(merged.expenses[0].date).toBeInstanceOf(Date);
   });
+
+  it('persists a removed optional expense field through a JSON round trip', () => {
+    const withRef: Expense = {
+      ...buildExpense('expense-1', 10),
+      travelReference: { type: 'route', routeId: 'route-1', description: 'A to B' }
+    };
+    const previous = { ...buildCostData(), expenses: [withRef] };
+    const { travelReference: _removed, ...withoutRef } = withRef;
+    void _removed;
+    const current = { ...buildCostData(), expenses: [withoutRef as Expense] };
+
+    const delta = createCostDataDelta(previous, current);
+    const wire = JSON.parse(JSON.stringify(delta)) as CostDataDelta;
+    const merged = applyCostDataDelta(previous, wire);
+
+    expect(merged.expenses[0]).not.toHaveProperty('travelReference');
+    expect(merged.expenses[0].amount).toBe(10);
+  });
 });
