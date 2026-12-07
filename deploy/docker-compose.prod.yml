@@ -1,8 +1,10 @@
-version: '3.8'
+# Production stack, run by deploy/remote-deploy.sh with Docker Compose v2 as project `travel-tracker`.
+# TRAVEL_TRACKER_IMAGE is the digest-pinned image deploy.sh resolved (recorded in .deployed-image).
+name: travel-tracker
 
 services:
   travel-tracker-admin:
-    image: ${IMAGE_REGISTRY}:5010/travel-tracker:latest
+    image: ${TRAVEL_TRACKER_IMAGE:?set by deploy/remote-deploy.sh to a digest-pinned image}
     container_name: travel-tracker-admin
     ports:
       - "127.0.0.1:${ADMIN_PORT:-3001}:3000"
@@ -25,13 +27,14 @@ services:
       # Use 127.0.0.1 (not localhost): glibc/Alpine often resolve localhost to ::1 first; Next
       # listens on 0.0.0.0 (IPv4 only), so ::1 checks fail and Docker marks the container unhealthy.
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3000/api/health"]
-      interval: 30s
+      # Every 5 minutes is enough on the Pi; the 2-minute start period covers a cold Next start.
+      interval: 5m
       timeout: 10s
       retries: 3
-      start_period: 40s
+      start_period: 2m
     
   travel-tracker-embed:
-    image: ${IMAGE_REGISTRY}:5010/travel-tracker:latest
+    image: ${TRAVEL_TRACKER_IMAGE:?set by deploy/remote-deploy.sh to a digest-pinned image}
     container_name: travel-tracker-embed
     ports:
       - "127.0.0.1:${EMBED_PORT:-3002}:3000"
@@ -44,6 +47,7 @@ services:
       - NEXT_PUBLIC_EMBED_DOMAIN=${EMBED_DOMAIN}
       - ADMIN_DOMAIN=${ADMIN_DOMAIN}
       - EMBED_DOMAIN=${EMBED_DOMAIN}
+      - INSTAGRAM_APP_ID=${INSTAGRAM_APP_ID}
     restart: unless-stopped
     networks:
       - travel-network
@@ -51,10 +55,11 @@ services:
       # Use 127.0.0.1 (not localhost): glibc/Alpine often resolve localhost to ::1 first; Next
       # listens on 0.0.0.0 (IPv4 only), so ::1 checks fail and Docker marks the container unhealthy.
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3000/api/health"]
-      interval: 30s
+      # Every 5 minutes is enough on the Pi; the 2-minute start period covers a cold Next start.
+      interval: 5m
       timeout: 10s
       retries: 3
-      start_period: 40s
+      start_period: 2m
 
 volumes:
   travel-data:
@@ -66,4 +71,4 @@ volumes:
 
 networks:
   travel-network:
-    driver: bridge 
+    driver: bridge

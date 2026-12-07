@@ -104,10 +104,17 @@ To embed a map on a third-party site use the code snippet found in the admin int
 
 ```bash
 git pull
-
-
-./deploy.sh
+./deploy.sh              # build, push, back up data, deploy
+./deploy.sh --deploy-only  # deploy the registry's latest image without building
+./deploy.sh --rollback     # redeploy the previously deployed image digest
 ```
+
+How the host runs it: `deploy.sh` copies `docker-compose.prod.yml`, `remote-deploy.sh` and `.env`
+to `DEPLOY_PATH` and calls `remote-deploy.sh`, which uses Docker Compose v2 (`docker compose`) as
+project `travel-tracker`. Each deploy pins the image by digest: the running one is recorded in
+`DEPLOY_PATH/.deployed-image`, the one before it in `.deployed-image.previous`. The data directory is
+backed up to `~/.local/state/travel-tracker/backups` while the services are stopped. Do not keep a
+separate hand-edited compose file on the host; change `docker-compose.prod.yml` instead.
 
 ---
 
