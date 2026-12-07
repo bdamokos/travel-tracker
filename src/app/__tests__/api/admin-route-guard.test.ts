@@ -108,7 +108,7 @@ describe('admin route guard', () => {
 
   it('discovers handlers exported through export lists and re-exports', () => {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const mod = require('../fixtures/route-export-forms/exportList') as Record<string, unknown>;
+    const mod = require('../utils/route-export-forms/exportList') as Record<string, unknown>;
     expect(handlerMethodsOf(mod)).toEqual(['GET', 'PATCH', 'DELETE']);
   });
 
