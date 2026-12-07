@@ -17,7 +17,7 @@
  * - hourly (5,000) and daily (10,000) weighted caps over rolling windows, answered the same way;
  * - optional "429 storm": the first `stormCount` requests are answered 429 with
  *   `Retry-After: stormRetryAfterSeconds` regardless of budget;
- * - date bounds: forecast host accepts today-92 … today+16, historical host 2016-01-01 … today+16;
+ * - date bounds: forecast host accepts today-92 … today+15, historical host 2016-01-01 … today+16;
  *   anything outside → 400 `{ error: true, reason }` like the real API.
  */
 
@@ -197,7 +197,7 @@ export function createOpenMeteoSimulator(options: OpenMeteoSimulatorOptions = {}
     const minMs = record.host === 'historical-forecast-api.open-meteo.com'
       ? Date.parse('2016-01-01T00:00:00.000Z')
       : todayMs - 92 * DAY_MS;
-    const maxMs = todayMs + 16 * DAY_MS;
+    const maxMs = todayMs + (record.host === 'historical-forecast-api.open-meteo.com' ? 16 : 15) * DAY_MS;
     if (startMs < minMs || endMs > maxMs) {
       return jsonResponse({ error: true, reason: `Parameter 'start_date'/'end_date' is out of allowed range from ${isoDay(minMs)} to ${isoDay(maxMs)}` }, 400);
     }
