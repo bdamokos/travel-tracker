@@ -273,6 +273,41 @@ describe('low configured minute budget', () => {
   });
 });
 
+describe('rate-limit headers before a stalled body', () => {
+  it('honours Retry-After from a 429 whose body then times out', async () => {
+    const calls: Array<{ url: string; at: number }> = [];
+    global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      calls.push({ url, at: Date.now() });
+      if (url.endsWith('stall')) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
+          }
+        });
+        return Promise.resolve(new Response(body, { status: 429, headers: { 'Retry-After': '60' } }));
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    }) as unknown as typeof fetch;
+
+    let stalled: string | null = null;
+    void weatherServiceTestUtils.rateLimitedFetch('https://upstream.test/stall', 'interactive')
+      .then(() => 'resolved', (error: Error) => error.message)
+      .then(value => {
+        stalled = value;
+      });
+    let nextDone = false;
+    void weatherServiceTestUtils.rateLimitedFetch('https://upstream.test/next', 'interactive').then(() => {
+      nextDone = true;
+    });
+    await driveUntil(() => nextDone, 120_000, 'next after stalled 429');
+    expect(stalled).toMatch(/timed out/);
+    const stallAt = calls.find(c => c.url.endsWith('stall'))!.at;
+    const nextAt = calls.find(c => c.url.endsWith('next'))!.at;
+    expect(nextAt - stallAt).toBeGreaterThanOrEqual(60_000);
+  });
+});
+
 describe('configurable per-process budgets', () => {
   it('defaults keep two processes together under the free tier (600/min, 5,000/h, 10,000/day)', () => {
     expect(2 * weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_MINUTE).toBeLessThan(600);

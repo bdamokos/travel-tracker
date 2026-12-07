@@ -445,7 +445,7 @@ const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
  * Fetches and buffers the whole response body under one timeout, so a peer that sends headers and
  * then stalls the body cannot pin the queue, single-flight entries or budgets beyond the timeout.
  */
-async function fetchWithTimeout(url: string): Promise<Response> {
+async function fetchWithTimeout(url: string, onHeaders?: (response: Response) => void): Promise<Response> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<never>((_resolve, reject) => {
@@ -458,6 +458,7 @@ async function fetchWithTimeout(url: string): Promise<Response> {
   try {
     const buffered = (async (): Promise<Response> => {
       const response = await fetch(url, { headers: { 'Accept': 'application/json' }, signal: controller.signal });
+      onHeaders?.(response);
       const body = NULL_BODY_STATUSES.has(response.status) ? null : await response.arrayBuffer();
       return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
     })();
@@ -478,7 +479,13 @@ async function fetchWithTimeout(url: string): Promise<Response> {
 async function performUpstreamAttempt(url: string, attempt: number): Promise<Response | 'retry'> {
   lastRequestTime = Date.now();
   log('HTTP GET', url);
-  const response = await fetchWithTimeout(url);
+  // Honour rate-limit headers as soon as they arrive, even if the body then times out.
+  const response = await fetchWithTimeout(url, headersOnly => {
+    const at = Date.now();
+    const hint = getRateLimitHeaderDelayMs(headersOnly.headers, headersOnly.status, at);
+    const waitMs = headersOnly.status === 429 ? Math.max(RATE_LIMIT_MS, hint?.waitMs ?? 0) : (hint?.waitMs ?? 0);
+    if (waitMs > 0) rateLimitBackoffUntil = Math.max(rateLimitBackoffUntil, at + waitMs);
+  });
   const responseTime = Date.now();
   const headerHint = getRateLimitHeaderDelayMs(response.headers, response.status, responseTime);
 
