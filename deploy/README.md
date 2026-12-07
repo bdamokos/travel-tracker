@@ -110,11 +110,15 @@ git pull
 ```
 
 How the host runs it: `deploy.sh` copies `docker-compose.prod.yml`, `remote-deploy.sh` and `.env`
-to `DEPLOY_PATH` and calls `remote-deploy.sh`, which uses Docker Compose v2 (`docker compose`) as
-project `travel-tracker`. Each deploy pins the image by digest: the running one is recorded in
-`DEPLOY_PATH/.deployed-image`, the one before it in `.deployed-image.previous`. The data directory is
-backed up to `~/.local/state/travel-tracker/backups` while the services are stopped. Do not keep a
-separate hand-edited compose file on the host; change `docker-compose.prod.yml` instead.
+to `DEPLOY_PATH` and calls `remote-deploy.sh`, which uses Docker Compose v2 (`docker compose`). The
+project name is Compose's default (the `DEPLOY_PATH` folder name, or `COMPOSE_PROJECT_NAME` in
+`.env`); the `travel-data` volume is named after it, so keep it stable. Each deploy pins the image by
+digest: the running one is recorded in `DEPLOY_PATH/.deployed-image`, the one before it in
+`.deployed-image.previous`. A deploy records its target in `.deployed-image.pending` and only
+promotes it after the services start, so a failed deploy never changes the rollback target. The data
+directory is backed up to `~/.local/state/travel-tracker/backups` while the services are stopped.
+`restore.sh` stops and restarts the services through `remote-deploy.sh` on the recorded image. Do not
+keep a separate hand-edited compose file on the host; change `docker-compose.prod.yml` instead.
 
 ---
 

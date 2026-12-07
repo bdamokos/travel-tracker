@@ -20,8 +20,8 @@
 # Roll back to the previous image (no rebuild):
 #                          ./deploy.sh --rollback
 #
-# The host runs docker-compose.prod.yml with Docker Compose v2 (`docker compose`) as project
-# `travel-tracker`, pinned to an image digest; the host-side steps live in remote-deploy.sh.
+# The host runs docker-compose.prod.yml with Docker Compose v2 (`docker compose`), pinned to an
+# image digest; the host-side steps live in remote-deploy.sh.
 #
 # ==============================================================================
 

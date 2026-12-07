@@ -209,10 +209,8 @@ echo "🔄 Connecting to remote server..."
 
 # Stop services
 echo "⏹️  Stopping remote services..."
-run_ssh "
-    cd $DEPLOY_PATH
-    docker-compose -f docker-compose.prod.yml down
-"
+# remote-deploy.sh (copied by deploy.sh) runs Docker Compose v2 with the recorded image digest.
+run_ssh "bash $DEPLOY_PATH/remote-deploy.sh stop"
 
 # Get remote data path
 REMOTE_DATA_PATH=$(run_ssh "
@@ -293,24 +291,7 @@ echo "✅ Backup restored successfully."
 
 # Restart services
 echo "▶️  Restarting services..."
-echo "▶️  Restarting services..."
-run_ssh "
-    cd $DEPLOY_PATH
-    
-    # Reload environment variables
-    set -a
-    source .env
-    set +a
-    
-    DATA_PATH=\${DATA_PATH:-~/travel-tracker/data}
-    DATA_PATH=\$(eval echo \$DATA_PATH)
-    export DATA_PATH
-    IMAGE_REGISTRY=\${REGISTRY_PULL_HOST:-\$REGISTRY_HOST}
-    export IMAGE_REGISTRY
-    
-    # Start services
-    docker-compose -f docker-compose.prod.yml up -d
-"
+run_ssh "bash $DEPLOY_PATH/remote-deploy.sh restart"
 
 echo
 echo "🎉 Restore Complete!"

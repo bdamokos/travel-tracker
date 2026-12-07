@@ -71,15 +71,16 @@ elif name == "ssh":
         if mode == "retry" and not (root / "retried").exists():
             (root / "retried").touch()
             sys.exit(1)
-    elif "DATA_PATH=" in command and "up -d" not in command:
+    elif "DATA_PATH=" in command:
         print("/test-only/remote data")
     elif command.startswith("sudo "):
         sys.exit(subprocess.call(["/bin/bash", "-c", command]))
     elif command.startswith("rm -f "):
         (root / "cleaned").touch()
     else:
-        assert "docker-compose" in command
-        if "up -d" in command: (root / "restarted").touch()
+        assert command in ("bash /test-only/deploy/remote-deploy.sh stop",
+                           "bash /test-only/deploy/remote-deploy.sh restart"), command
+        if command.endswith(" restart"): (root / "restarted").touch()
 elif name == "scp":
     if mode == "upload": sys.exit(1)
     shutil.copyfile(args[-2], root / "uploaded.tar.gz")
@@ -121,7 +122,7 @@ class RestoreAuthenticationTest(unittest.TestCase):
             # Never copy or source deployment configuration from the checkout.
             bin_dir = root / "bin"
             bin_dir.mkdir()
-            for name in ("security", "sshpass", "ssh", "scp", "sudo", "docker-compose"):
+            for name in ("security", "sshpass", "ssh", "scp", "sudo"):
                 stub = bin_dir / name
                 stub.write_text(STUB)
                 stub.chmod(0o700)

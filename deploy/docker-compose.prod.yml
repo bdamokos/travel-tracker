@@ -1,6 +1,7 @@
-# Production stack, run by deploy/remote-deploy.sh with Docker Compose v2 as project `travel-tracker`.
-# TRAVEL_TRACKER_IMAGE is the digest-pinned image deploy.sh resolved (recorded in .deployed-image).
-name: travel-tracker
+# Production stack, run by deploy/remote-deploy.sh with Docker Compose v2. The project name stays
+# Compose's default (the DEPLOY_PATH folder, or COMPOSE_PROJECT_NAME): the travel-data volume is
+# named after it. TRAVEL_TRACKER_IMAGE is the digest-pinned image deploy.sh resolved (recorded in
+# .deployed-image).
 
 services:
   travel-tracker-admin:

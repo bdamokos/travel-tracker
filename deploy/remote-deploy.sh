@@ -3,13 +3,20 @@
 # Travel Tracker: steps that run on the deployment host (copied there by deploy.sh)
 # ==============================================================================
 #
-# One compose file (docker-compose.prod.yml), Docker Compose v2 (`docker compose`), project name
-# `travel-tracker`, and an image pinned by digest. The digest that is running is recorded in
-# .deployed-image and the one before it in .deployed-image.previous, so a rollback needs no rebuild.
+# One compose file (docker-compose.prod.yml), Docker Compose v2 (`docker compose`) and an image
+# pinned by digest. The project name is Compose's default (the DEPLOY_PATH folder name, or
+# COMPOSE_PROJECT_NAME from .env), as before: the data volume is named after the project, so
+# forcing a name would start existing installs on an empty volume.
 #
-# USAGE (from deploy.sh, in DEPLOY_PATH):
-#   remote-deploy.sh prepare [latest|rollback]  resolve the image digest, stop the running services
-#   remote-deploy.sh start                       start the services on the recorded digest
+# Image records: `prepare` writes the target to .deployed-image.pending; only a successful `start`
+# promotes it to .deployed-image and moves the image it replaces to .deployed-image.previous, so a
+# deploy that fails before startup never changes the rollback target.
+#
+# USAGE (from deploy.sh or restore.sh, in DEPLOY_PATH):
+#   remote-deploy.sh prepare [latest|rollback]  resolve and pull the target digest, stop the services
+#   remote-deploy.sh start                       start the prepared image and record it as deployed
+#   remote-deploy.sh stop                        stop the services
+#   remote-deploy.sh restart                     start the recorded deployed image (no history change)
 #   remote-deploy.sh data-path                   print the resolved data directory
 #   remote-deploy.sh logs                        follow service logs
 # ==============================================================================
@@ -36,7 +43,20 @@ compose() {
         echo "❌ Docker Compose v2 ('docker compose') is required on the deployment host." >&2
         exit 1
     fi
-    docker compose -p travel-tracker -f docker-compose.prod.yml "$@"
+    docker compose -f docker-compose.prod.yml "$@"
+}
+
+# `down` ignores the image, but the compose file requires TRAVEL_TRACKER_IMAGE to be set.
+stop_services() {
+    echo "⏹️  Stopping running services..."
+    TRAVEL_TRACKER_IMAGE=${1:-unused-by-down} compose down
+}
+
+start_services() {
+    echo "▶️  Starting services on $1..."
+    TRAVEL_TRACKER_IMAGE=$1 compose up -d
+    echo "📊 Services status:"
+    TRAVEL_TRACKER_IMAGE=$1 compose ps
 }
 
 recorded_image() {
@@ -44,7 +64,9 @@ recorded_image() {
 }
 
 resolve_latest_digest() {
-    docker pull "$IMAGE_REPO:$IMAGE_TAG" >/dev/null
+    # Command substitution does not inherit errexit: without the explicit return a failed pull
+    # would go on to inspect a stale cached tag and deploy the old release.
+    docker pull "$IMAGE_REPO:$IMAGE_TAG" >/dev/null || return $?
     docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE_REPO:$IMAGE_TAG" \
         | grep "^${IMAGE_REPO}@sha256:" | head -1
 }
@@ -70,32 +92,39 @@ case "${1:-}" in
         fi
         echo "📌 Target image: $target"
         docker pull "$target" >/dev/null
-
-        # Stop whatever runs in the project now (the image does not matter for `down`).
-        echo "⏹️  Stopping running services..."
-        TRAVEL_TRACKER_IMAGE=${current:-$target} compose down
-
+        printf '%s\n' "$target" > .deployed-image.pending
+        stop_services "$current"
+        ;;
+    start)
+        target=$(recorded_image .deployed-image.pending)
+        if [ -z "$target" ]; then
+            echo "❌ No image in .deployed-image.pending; run prepare first." >&2
+            exit 1
+        fi
+        start_services "$target"
+        current=$(recorded_image .deployed-image)
         if [ -n "$current" ] && [ "$current" != "$target" ]; then
             printf '%s\n' "$current" > .deployed-image.previous
         fi
         printf '%s\n' "$target" > .deployed-image
-        ;;
-    start)
-        target=$(recorded_image .deployed-image)
-        if [ -z "$target" ]; then
-            echo "❌ No image recorded in .deployed-image; run prepare first." >&2
-            exit 1
-        fi
-        echo "▶️  Starting services on $target..."
-        TRAVEL_TRACKER_IMAGE=$target compose up -d
-        echo "📊 Services status:"
-        TRAVEL_TRACKER_IMAGE=$target compose ps
+        rm -f .deployed-image.pending
         echo ""
         echo "🌐 Admin Interface: http://127.0.0.1:${ADMIN_PORT:-3001} (via Cloudflare Tunnel/Access)"
         echo "🌐 Embed Interface: http://127.0.0.1:${EMBED_PORT:-3002} (via Cloudflare Tunnel)"
         echo "💾 Data is persisted at: $DATA_PATH"
         echo "🧹 Cleaning up dangling Docker images..."
         docker image prune -f >/dev/null
+        ;;
+    stop)
+        stop_services "$(recorded_image .deployed-image)"
+        ;;
+    restart)
+        target=$(recorded_image .deployed-image)
+        if [ -z "$target" ]; then
+            echo "❌ No image recorded in .deployed-image; deploy with deploy.sh first." >&2
+            exit 1
+        fi
+        start_services "$target"
         ;;
     data-path)
         printf '%s' "$DATA_PATH"
@@ -104,7 +133,7 @@ case "${1:-}" in
         TRAVEL_TRACKER_IMAGE=$(recorded_image .deployed-image) compose logs -f
         ;;
     *)
-        echo "Usage: $0 prepare [latest|rollback] | start | data-path | logs" >&2
+        echo "Usage: $0 prepare [latest|rollback] | start | stop | restart | data-path | logs" >&2
         exit 2
         ;;
 esac
