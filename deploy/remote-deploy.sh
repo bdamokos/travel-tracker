@@ -66,6 +66,28 @@ recorded_image() {
     cat "$1" 2>/dev/null || true
 }
 
+# Retention on a shared host: remove only this project's images (IMAGE_REPO), by exact ID, keeping
+# the deployed and the rollback image. Never `docker image prune`: it deletes other projects'
+# untagged rollback images too.
+remove_superseded_images() {
+    local keep="" ref id
+    for ref in "$@"; do
+        [ -n "$ref" ] || continue
+        id=$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null) || continue
+        keep="$keep $id"
+    done
+    docker image ls --no-trunc --format '{{.ID}}' "$IMAGE_REPO" | sort -u | while read -r id; do
+        case " $keep " in
+            *" $id "*) ;;
+            *)
+                echo "   removing $id"
+                # Images still used by a container, or carrying another repository's tag, stay.
+                docker image rm "$id" >/dev/null 2>&1 || echo "   kept $id (in use or tagged elsewhere)"
+                ;;
+        esac
+    done
+}
+
 LOCK_DIR=.deploy.lock
 
 fail() {
@@ -144,8 +166,8 @@ case "${1:-}" in
         echo "🌐 Admin Interface: http://127.0.0.1:${ADMIN_PORT:-3001} (via Cloudflare Tunnel/Access)"
         echo "🌐 Embed Interface: http://127.0.0.1:${EMBED_PORT:-3002} (via Cloudflare Tunnel)"
         echo "💾 Data is persisted at: $DATA_PATH"
-        echo "🧹 Cleaning up dangling Docker images..."
-        docker image prune -f >/dev/null
+        echo "🧹 Removing superseded $IMAGE_REPO images (keeping the deployed and rollback images)..."
+        remove_superseded_images "$target" "$(recorded_image .deployed-image.previous)"
         ;;
     release)
         if [ -n "${2:-}" ] && [ "$(lock_owner)" = "$2" ]; then
