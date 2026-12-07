@@ -40,9 +40,11 @@ describe('React State Timing Test', () => {
     console.log(`✅ Test trip created with ID: ${testTripId}`)
 
     // 2. Generate route points (simulating handleRouteAdded)
+    // 'plane' uses the deterministic great-circle path; 'train' would call the live Overpass/OSRM
+    // services, making this test network-dependent (429s and >10 s timeouts).
     const transportation: Transportation = {
       id: 'react-test-route',
-      type: 'train',
+      type: 'plane',
       from: 'Berlin',
       to: 'Munich',
       fromCoordinates: [52.5200, 13.4050],
@@ -95,7 +97,7 @@ describe('React State Timing Test', () => {
       to: 'Munich',
       fromCoords: [52.5200, 13.4050],
       toCoords: [48.1351, 11.5820],
-      transportType: 'train',
+      transportType: 'plane',
       date: new Date(),
       duration: '4h',
       notes: 'Test route',
