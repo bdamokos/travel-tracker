@@ -1,4 +1,17 @@
 import '@testing-library/jest-dom'
+import { mkdtempSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+
+// Every test file gets its own throwaway data directory unless it sets one itself; getDataDir()
+// refuses to fall back to ./data (real user data) under Jest.
+if (!process.env.TEST_DATA_DIR) {
+  const defaultTestDataDir = mkdtempSync(join(tmpdir(), 'travel-tracker-test-data-'))
+  process.env.TEST_DATA_DIR = defaultTestDataDir
+  afterAll(() => {
+    rmSync(defaultTestDataDir, { recursive: true, force: true })
+  })
+}
 
 // Some UI tests can be slow on busy CI machines.
 jest.setTimeout(30_000)
