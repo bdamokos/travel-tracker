@@ -24,3 +24,12 @@ jobs:
 
       - name: Build project
         run: bun run build
+
+      - name: Check the standalone server includes instrumentation (startup warm-up)
+        run: |
+          # Next only bundles instrumentation into standalone output when it lives next to the app
+          # directory (src/instrumentation.ts here); a root-level file compiles but is left out.
+          test -f .next/standalone/.next/server/instrumentation.js || {
+            echo "::error::.next/standalone/.next/server/instrumentation.js is missing; keep instrumentation.ts in src/"
+            exit 1
+          }
