@@ -1,4 +1,4 @@
-import { bindPopupTodayWeather, createTodayWeatherStore, type PopupWeatherMarker } from '@/app/lib/todayWeatherClient';
+import { bindPopupTodayWeather, createDailyTodayWeatherStores, createTodayWeatherStore, type PopupWeatherMarker } from '@/app/lib/todayWeatherClient';
 
 type BatchBody = { data: { results: Record<string, unknown>; pending: string[] } };
 
@@ -180,6 +180,30 @@ describe('createTodayWeatherStore', () => {
     unsubscribe();
     await store.load([A]);
     expect(listener).not.toHaveBeenCalled();
+  });
+});
+
+describe('createDailyTodayWeatherStores', () => {
+  it('switches to a new store for the new UTC day and loads the points for that date', async () => {
+    const fetchImpl = jest.fn(async (url: string) => {
+      const date = new URL(url, 'http://localhost').searchParams.get('date');
+      return jsonResponse({ data: { results: { [A]: weather(date === '2026-12-07' ? 7 : 6) }, pending: [] } });
+    });
+    let nowISO = '2026-12-06T23:59:00.000Z';
+    const stores = createDailyTodayWeatherStores([A], { fetchImpl: fetchImpl as unknown as typeof fetch, now: () => new Date(nowISO) });
+    const first = stores.current();
+    await first.whenIdle();
+    expect(first.get(A)?.temp).toBe(6);
+    expect(stores.current()).toBe(first);
+
+    nowISO = '2026-12-07T00:01:00.000Z';
+    const second = stores.current();
+    expect(second).not.toBe(first);
+    await second.whenIdle();
+    expect(second.get(A)?.temp).toBe(7);
+    expect(fetchImpl.mock.calls.map(call => new URL(String(call[0]), 'http://localhost').searchParams.get('date')))
+      .toEqual(['2026-12-06', '2026-12-07']);
+    stores.dispose();
   });
 });
 

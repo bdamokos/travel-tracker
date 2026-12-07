@@ -164,6 +164,40 @@ export function createTodayWeatherStore({
   };
 }
 
+export type DailyTodayWeatherStores = {
+  /** The store for the current UTC day; a new day disposes yesterday's store and loads the points again. */
+  current: () => TodayWeatherStore;
+  dispose: () => void;
+};
+
+/**
+ * Keeps one today-weather store per UTC day for a long-lived map, so markers rebuilt after midnight
+ * (for example on zoom) show the new day's weather instead of yesterday's under "today".
+ */
+export function createDailyTodayWeatherStores(
+  pointKeys: string[],
+  options: Omit<TodayWeatherStoreOptions, 'date'> & { now?: () => Date } = {}
+): DailyTodayWeatherStores {
+  const { now = () => new Date(), ...storeOptions } = options;
+  const utcDay = (): string => now().toISOString().slice(0, 10);
+  let date = utcDay();
+  let store = createTodayWeatherStore({ ...storeOptions, date });
+  void store.load(pointKeys);
+  return {
+    current: () => {
+      const today = utcDay();
+      if (today !== date) {
+        store.dispose();
+        date = today;
+        store = createTodayWeatherStore({ ...storeOptions, date });
+        void store.load(pointKeys);
+      }
+      return store;
+    },
+    dispose: () => store.dispose()
+  };
+}
+
 /** The part of a Leaflet marker that popup weather binding needs. */
 export type PopupWeatherMarker = {
   on: (type: 'add' | 'remove', fn: () => void) => unknown;

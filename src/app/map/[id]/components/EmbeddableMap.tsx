@@ -12,7 +12,7 @@ import { getRouteStyle, transportationConfig } from '@/app/lib/routeUtils';
 import { getLeafMapRouteSegments, resolveMapRouteSegmentPoints } from '@/app/lib/mapRouteDisplay';
 import type { MapTravelData } from '@/app/types';
 import { toWeatherPointKey } from '@/app/lib/weatherPointKey';
-import { bindPopupTodayWeather, createTodayWeatherStore, type TodayWeatherBlock } from '@/app/lib/todayWeatherClient';
+import { bindPopupTodayWeather, createDailyTodayWeatherStores, type TodayWeatherBlock } from '@/app/lib/todayWeatherClient';
 import {
   attachMarkerKeyHandlers,
   buildLocationAriaLabel,
@@ -903,11 +903,13 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
     };
 
     let isDisposed = false;
-    const todayWeather = createTodayWeatherStore({ date: new Date().toISOString().slice(0, 10) });
-    void todayWeather.load(mergedLocations.map(location => toWeatherPointKey(location.coordinates)));
+    const todayWeatherStores = createDailyTodayWeatherStores(
+      mergedLocations.map(location => toWeatherPointKey(location.coordinates))
+    );
 
     const attachPopupAndEnrich = async (marker: L.Marker, location: GroupItem) => {
       const pointKey = toWeatherPointKey(location.coordinates);
+      const todayWeather = todayWeatherStores.current();
       let wikipediaData: WikipediaPopupData | undefined;
       const renderPopup = () => generatePopupHTML(location, wikipediaData, todayWeather.get(pointKey));
       marker.bindPopup(renderPopup(), { maxWidth: 400, className: 'wikipedia-popup' });
@@ -1329,7 +1331,7 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
     // Cleanup function
     return () => {
       isDisposed = true;
-      todayWeather.dispose();
+      todayWeatherStores.dispose();
       map.off('zoomend', onViewChange);
       clearAllMarkers();
       if (mapRef.current) {
