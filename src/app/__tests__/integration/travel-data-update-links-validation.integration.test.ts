@@ -53,7 +53,7 @@ describe('Travel Data Update Links API - Trip Boundary Validation', () => {
       routes: [
         {
           id: 'test-route-1',
-          type: 'flight',
+          type: 'plane',
           from: 'Test Location 1',
           to: 'Test Location 2',
           date: '2024-01-02T00:00:00.000Z'
