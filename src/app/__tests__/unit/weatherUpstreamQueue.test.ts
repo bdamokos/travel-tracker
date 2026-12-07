@@ -64,10 +64,14 @@ describe('upstream queue 429 handling', () => {
 
 describe('upstream request timeout', () => {
   it('aborts a hung upstream call, rejects it and serves the next request', async () => {
+    let hungAborted = false;
     global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       if (String(input).endsWith('hung')) {
         return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+          init?.signal?.addEventListener('abort', () => {
+            hungAborted = true;
+            reject(new Error('aborted'));
+          });
         });
       }
       return Promise.resolve(jsonResponse(200));
@@ -83,6 +87,7 @@ describe('upstream request timeout', () => {
 
     await jest.advanceTimersByTimeAsync(weatherModuleTimeout() + 2_000);
     await expect(hungOutcome).resolves.toMatch(/timed out/);
+    expect(hungAborted).toBe(true);
     expect(nextStatus).toBe(200);
   });
 });
@@ -95,13 +100,17 @@ function weatherModuleTimeout(): number {
 
 describe('upstream body timeout', () => {
   it('keeps the timeout active while the response body is read', async () => {
+    let bodyAborted = false;
     global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       if (String(input).endsWith('hung-body')) {
         // Headers arrive at once; the body never finishes unless the request is aborted.
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(new TextEncoder().encode('{"partial":'));
-            init?.signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
+            init?.signal?.addEventListener('abort', () => {
+              bodyAborted = true;
+              controller.error(new Error('aborted'));
+            });
           }
         });
         return Promise.resolve(new Response(body, { status: 200 }));
@@ -119,5 +128,6 @@ describe('upstream body timeout', () => {
 
     await jest.advanceTimersByTimeAsync(weatherModuleTimeout() + 2_000);
     expect(settled).toMatch(/^error: .*timed out/);
+    expect(bodyAborted).toBe(true);
   });
 });
