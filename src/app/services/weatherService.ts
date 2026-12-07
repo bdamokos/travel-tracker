@@ -1152,6 +1152,11 @@ export type WeatherBatchResult = {
   pending: string[];
   /** Points for which no weather could be obtained. */
   unavailable: string[];
+  /**
+   * Points whose result is an expired cached row, served because a fresh fetch failed (for example
+   * the upstream allowance is spent). Present only when non-empty; such responses are not public-cached.
+   */
+  stale?: string[];
   /** Present when `pending` is non-empty: when asking again is likely to make progress. */
   retryAfterMs?: number;
 };
@@ -1216,6 +1221,22 @@ async function readFreshSingleDay(coords: [number, number], dayISO: string, now:
   const cached = await readCache(buildCacheKey(coords, dayISO, dayISO));
   if (!cached || getCacheSkipReasons(cached, now).length > 0) return null;
   return cached.summary.dailyWeather.find(d => d.date === dayISO) ?? null;
+}
+
+async function readExpiredSingleDay(coords: [number, number], dayISO: string): Promise<WeatherData | null> {
+  const cached = await readCache(buildCacheKey(coords, dayISO, dayISO), { includeExpired: true });
+  return cached?.summary.dailyWeather.find(d => d.date === dayISO) ?? null;
+}
+
+/**
+ * Locations per multi-location forecast request: at most OPEN_METEO_MAX_LOCATIONS_PER_REQUEST, and
+ * small enough that one request fits the priority's per-minute budget, so a low configured limit
+ * splits batches instead of letting one request exceed it.
+ */
+function forecastChunkSize(dayISO: string, priority: WeatherFetchPriority): number {
+  const perLocationWeight = upstreamRequestWeight(buildOpenMeteoDailyUrl([0], [0], dayISO, dayISO, 'forecast'));
+  const fitting = Math.floor(minuteLimitFor(priority) / perLocationWeight);
+  return Math.max(1, Math.min(OPEN_METEO_MAX_LOCATIONS_PER_REQUEST, fitting));
 }
 
 type ForecastChunkAttempt = { found: Map<string, WeatherData>; retryable: boolean };
@@ -1287,6 +1308,30 @@ async function fetchForecastDayChunk(
   return outcome.found;
 }
 
+/**
+ * Stale rows beat no rows: a point whose fresh fetch failed (spent allowance, upstream error) gets
+ * its expired single-day row when one exists, as `getWeatherForLocation` does for ranges.
+ */
+async function fillUnavailableFromStaleRows(
+  points: BatchPoint[],
+  dayISO: string,
+  results: Record<string, WeatherData>,
+  unavailable: Set<string>,
+  staleKeys: Set<string>
+): Promise<void> {
+  const candidates = points.filter(point => unavailable.has(point.key) && !results[point.key]);
+  if (candidates.length === 0) return;
+  const rows = await Promise.all(candidates.map(point => readExpiredSingleDay(point.coords, dayISO)));
+  candidates.forEach((point, idx) => {
+    const row = rows[idx];
+    if (!row) return;
+    results[point.key] = row;
+    staleKeys.add(point.key);
+    unavailable.delete(point.key);
+  });
+  if (staleKeys.size > 0) log('batch:stale-fallback', { dayISO, stale: staleKeys.size });
+}
+
 class WeatherService {
   async getWeatherForLocation(
     location: Location,
@@ -1341,7 +1386,7 @@ class WeatherService {
       const stale = await readCache(key, { includeExpired: true });
       if (stale && stale.summary.dailyWeather.length > 0) {
         log('cache:stale-on-quota', { key, count: stale.summary.dailyWeather.length });
-        return { ...stale.summary, summary: summarize(stale.summary.dailyWeather) };
+        return { ...stale.summary, summary: summarize(stale.summary.dailyWeather), servedStale: true };
       }
       throw error;
     }
@@ -1441,6 +1486,15 @@ class WeatherService {
     date: Date,
     options?: { priority?: WeatherFetchPriority }
   ): Promise<WeatherData> {
+    return (await this.getWeatherForDateWithFreshness(coords, date, options)).weather;
+  }
+
+  /** Like getWeatherForDate, also telling whether the row is an expired one served on a refused fetch. */
+  async getWeatherForDateWithFreshness(
+    coords: [number, number],
+    date: Date,
+    options?: { priority?: WeatherFetchPriority }
+  ): Promise<{ weather: WeatherData; servedStale: boolean }> {
     validateCoordinates(coords);
     if (!isValid(date)) {
       throw new Error('Invalid weather date');
@@ -1461,7 +1515,7 @@ class WeatherService {
     const summary = await this.getWeatherForLocation(location, { priority: options?.priority });
     const cached = summary.dailyWeather.find(item => item.date === dayISO) ?? summary.dailyWeather[0];
     if (cached) {
-      return cached;
+      return { weather: cached, servedStale: summary.servedStale === true };
     }
 
     throw new Error(`No weather data available for ${dayISO}`);
@@ -1493,7 +1547,9 @@ class WeatherService {
     const unavailable = new Set<string>();
 
     const priority: WeatherFetchPriority = options.priority ?? 'interactive';
-    const work = this.fillTodayWeatherBatch(ordered, dayISO, results, unavailable, priority);
+    const staleKeys = new Set<string>();
+    const work = this.fillTodayWeatherBatch(ordered, dayISO, results, unavailable, priority)
+      .then(() => fillUnavailableFromStaleRows(ordered, dayISO, results, unavailable, staleKeys));
     if (options.deadlineMs != null) {
       const outcome = await withDeadline(work, options.deadlineMs);
       if (outcome.status === 'timeout') {
@@ -1506,12 +1562,16 @@ class WeatherService {
     // Snapshot: the background work may keep mutating `results`/`unavailable` after a timeout.
     const snapshotResults: Record<string, WeatherData> = { ...results };
     const snapshotUnavailable = ordered.map(p => p.key).filter(key => unavailable.has(key) && !snapshotResults[key]);
+    const snapshotStale = ordered.map(p => p.key).filter(key => staleKeys.has(key) && snapshotResults[key]);
     const pending = ordered
       .map(p => p.key)
       .filter(key => !snapshotResults[key] && !unavailable.has(key));
-    if (pending.length === 0) return { date: dayISO, results: snapshotResults, pending, unavailable: snapshotUnavailable };
-    const retryAfterMs = Math.max(BATCH_PENDING_RETRY_AFTER_MS, interactiveColdBudgetRetryMs(pending.length, Date.now()));
-    return { date: dayISO, results: snapshotResults, pending, unavailable: snapshotUnavailable, retryAfterMs };
+    const result: WeatherBatchResult = { date: dayISO, results: snapshotResults, pending, unavailable: snapshotUnavailable };
+    if (snapshotStale.length > 0) result.stale = snapshotStale;
+    if (pending.length > 0) {
+      result.retryAfterMs = Math.max(BATCH_PENDING_RETRY_AFTER_MS, interactiveColdBudgetRetryMs(pending.length, Date.now()));
+    }
+    return result;
   }
 
   private async fillTodayWeatherBatch(
@@ -1573,7 +1633,7 @@ class WeatherService {
         }
         if (fetchable.length > 0) interactiveColdPointLedger.push({ at: nowMs, points: fetchable.length });
       }
-      for (const chunk of chunkArray(fetchable, OPEN_METEO_MAX_LOCATIONS_PER_REQUEST)) {
+      for (const chunk of chunkArray(fetchable, forecastChunkSize(dayISO, priority))) {
         const priorityRef: WeatherPriorityRef = { priority };
         const chunkPromise = fetchForecastDayChunk(chunk, dayISO, priorityRef);
         for (const point of chunk) {

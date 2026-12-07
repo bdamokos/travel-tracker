@@ -13,6 +13,7 @@ jest.mock('@/app/services/weatherService', () => {
     weatherService: {
       getWeatherForLocation: jest.fn(),
       getWeatherForDate: jest.fn(),
+      getWeatherForDateWithFreshness: jest.fn(),
       getWeatherForecast: jest.fn(),
     },
   };
@@ -38,7 +39,7 @@ describe('weather route deadlines', () => {
   });
 
   it.each([
-    ['date', 'lat=1&lon=2&date=2026-06-01', 'getWeatherForDate'],
+    ['date', 'lat=1&lon=2&date=2026-06-01', 'getWeatherForDateWithFreshness'],
     ['location', 'lat=1&lon=2&start=2026-06-01&end=2026-06-03', 'getWeatherForLocation'],
   ])('answers /%s with 503 + Retry-After when the service exceeds 25 s', async (path, query, method) => {
     mockWeatherService[method].mockReturnValue(new Promise(() => {}));
@@ -52,7 +53,7 @@ describe('weather route deadlines', () => {
 
   it('keeps the successful /date response unchanged when the service is fast', async () => {
     const weather = { date: '2026-06-01' };
-    mockWeatherService.getWeatherForDate.mockResolvedValue(weather);
+    mockWeatherService.getWeatherForDateWithFreshness.mockResolvedValue({ weather, servedStale: false });
     const response = await call('date', 'lat=1&lon=2&date=2026-06-01');
     expect(response.status).toBe(200);
     expect(response.headers.get('Cache-Control')).toBe('public, max-age=0, s-maxage=21600, stale-while-revalidate=86400');
@@ -61,7 +62,7 @@ describe('weather route deadlines', () => {
 
   it('keeps 500 for service errors before the deadline', async () => {
     jest.spyOn(console, 'error').mockImplementation(() => {});
-    mockWeatherService.getWeatherForDate.mockRejectedValue(new Error('No weather data available'));
+    mockWeatherService.getWeatherForDateWithFreshness.mockRejectedValue(new Error('No weather data available'));
     const response = await call('date', 'lat=1&lon=2&date=2026-06-01');
     expect(response.status).toBe(500);
   });

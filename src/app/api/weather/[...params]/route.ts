@@ -92,15 +92,15 @@ export async function GET(
       if (!dateStr) return badRequest('date is required');
       const date = parseWeatherDateInput(dateStr);
       if (!date) return badRequest('date must use YYYY-MM-DD');
-      const outcome = await withDeadline(weatherService.getWeatherForDate([lat, lon], date), WEATHER_SINGLE_DEADLINE_MS);
+      const outcome = await withDeadline(weatherService.getWeatherForDateWithFreshness([lat, lon], date), WEATHER_SINGLE_DEADLINE_MS);
       if (outcome.status === 'timeout') return stillWorking();
-      const weather = outcome.value;
+      const { weather, servedStale } = outcome.value;
       return NextResponse.json(
         { success: true, data: { dailyWeather: [weather] } },
         {
           headers: {
-            // Weather for a specific day changes rarely; cache for 6 hours at CDN
-            'Cache-Control': 'public, max-age=0, s-maxage=21600, stale-while-revalidate=86400'
+            // Weather for a specific day changes rarely; cache for 6 hours at CDN (never stale fallbacks)
+            'Cache-Control': servedStale ? 'no-store' : 'public, max-age=0, s-maxage=21600, stale-while-revalidate=86400'
           }
         }
       );
@@ -152,7 +152,7 @@ export async function GET(
         headers: {
           // Range queries combine historical/forecast; cache 2 hours at CDN
           'Cache-Control': weatherCacheControl(
-            summary.dailyWeather.length,
+            summary.servedStale ? 0 : summary.dailyWeather.length,
             'public, max-age=0, s-maxage=7200, stale-while-revalidate=86400'
           )
         }

@@ -26,13 +26,14 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     if ('error' in parsed) return badRequest(parsed.error);
 
     const batch = await weatherService.getTodayWeatherBatch(parsed.points, { date, deadlineMs: WEATHER_BATCH_DEADLINE_MS });
-    const complete = batch.pending.length === 0 && batch.unavailable.length === 0;
+    const complete = batch.pending.length === 0 && batch.unavailable.length === 0 && !batch.stale?.length;
     console.log('[WeatherAPI] batch', {
       date: batch.date,
       points: parsed.points.length,
       results: Object.keys(batch.results).length,
       pending: batch.pending.length,
-      unavailable: batch.unavailable.length
+      unavailable: batch.unavailable.length,
+      stale: batch.stale?.length ?? 0
     });
     return NextResponse.json(
       { success: true, data: batch },

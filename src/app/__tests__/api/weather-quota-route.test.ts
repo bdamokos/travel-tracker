@@ -14,6 +14,7 @@ jest.mock('@/app/services/weatherService', () => {
     weatherService: {
       getWeatherForLocation: jest.fn(),
       getWeatherForDate: jest.fn(),
+      getWeatherForDateWithFreshness: jest.fn(),
       getWeatherForecast: jest.fn(),
     },
   };
@@ -39,7 +40,7 @@ describe('weather routes under upstream quota exhaustion', () => {
   });
 
   it.each([
-    ['date', 'lat=1&lon=2&date=2026-06-01', 'getWeatherForDate'],
+    ['date', 'lat=1&lon=2&date=2026-06-01', 'getWeatherForDateWithFreshness'],
     ['location', 'lat=1&lon=2&start=2026-06-01&end=2026-06-03', 'getWeatherForLocation'],
     ['forecast', 'lat=1&lon=2&days=7', 'getWeatherForecast'],
   ])('answers /%s with an uncached 503 + Retry-After', async (path, query, method) => {
@@ -62,6 +63,23 @@ describe('weather routes under upstream quota exhaustion', () => {
     mockWeatherService.getWeatherForecast.mockResolvedValue([]);
     const response = await call('forecast', 'lat=1&lon=2&days=7');
     expect(response.headers.get('Cache-Control')).toBe('no-store');
+  });
+
+  it('never shares a stale /location fallback through the CDN', async () => {
+    mockWeatherService.getWeatherForLocation.mockResolvedValue({
+      locationId: 'x', startDate: '2026-06-01', endDate: '2026-06-01', dailyWeather: [{ date: '2026-06-01' }], summary: {}, servedStale: true,
+    });
+    const response = await call('location', 'lat=1&lon=2&start=2026-06-01&end=2026-06-01');
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+  });
+
+  it('never shares a stale /date fallback through the CDN', async () => {
+    mockWeatherService.getWeatherForDateWithFreshness.mockResolvedValue({ weather: { date: '2026-06-01' }, servedStale: true });
+    const response = await call('date', 'lat=1&lon=2&date=2026-06-01');
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    await expect(response.json()).resolves.toEqual({ success: true, data: { dailyWeather: [{ date: '2026-06-01' }] } });
   });
 
   it('keeps public caching for non-empty /location results', async () => {

@@ -202,6 +202,74 @@ describe('quota exhaustion reaches callers', () => {
     await driveUntil(() => outcome !== 'unsettled', 60_000, 'stale range');
     expect(outcome).not.toBeInstanceOf(Error);
     expect((outcome as typeof first)!.dailyWeather.map(d => d.date)).toEqual(first!.dailyWeather.map(d => d.date));
+    expect((outcome as typeof first)!.servedStale).toBe(true);
+    expect(first!.servedStale).toBeUndefined();
+  });
+});
+
+describe('batch on a spent allowance', () => {
+  it('serves expired cached rows for today instead of marking the points unavailable', async () => {
+    const sim = createOpenMeteoSimulator();
+    sim.install();
+    const points: Array<[number, number]> = [[10, 20], [11, 21]];
+    let first: Awaited<ReturnType<typeof weatherService.getTodayWeatherBatch>> | null = null;
+    void weatherService.getTodayWeatherBatch(points).then(value => {
+      first = value;
+    });
+    await driveUntil(() => first !== null, 60_000, 'warm batch');
+    expect(Object.keys(first!.results)).toHaveLength(2);
+    expect(first!.stale).toBeUndefined();
+
+    // Same day, after today's rows expired (1 h), with the daily allowance spent.
+    jest.setSystemTime(NOW_MS + 2 * 60 * 60_000);
+    weatherServiceTestUtils.recordUpstreamWeightForTests(weatherModule.UPSTREAM_WEIGHTED_CALLS_PER_DAY);
+    const requestsBefore = sim.mark();
+    let second: Awaited<ReturnType<typeof weatherService.getTodayWeatherBatch>> | null = null;
+    void weatherService.getTodayWeatherBatch([...points, [12, 22]]).then(value => {
+      second = value;
+    });
+    await driveUntil(() => second !== null, 60_000, 'stale batch');
+    expect(sim.requests.length).toBe(requestsBefore);
+    expect(Object.keys(second!.results).sort()).toEqual(['10.0000,20.0000', '11.0000,21.0000']);
+    expect(second!.results['10.0000,20.0000']).toEqual(first!.results['10.0000,20.0000']);
+    expect(second!.stale?.sort()).toEqual(['10.0000,20.0000', '11.0000,21.0000']);
+    expect(second!.unavailable).toEqual(['12.0000,22.0000']);
+  });
+});
+
+describe('low configured minute budget', () => {
+  it('splits batches so no single request exceeds WEATHER_UPSTREAM_MAX_WEIGHT_PER_MINUTE', async () => {
+    const saved = { ...process.env };
+    process.env.WEATHER_UPSTREAM_MAX_WEIGHT_PER_MINUTE = '20';
+    try {
+      let fresh: WeatherModule | null = null;
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        fresh = require('@/app/services/weatherService');
+      });
+      const service = fresh!.weatherService;
+      fresh!.weatherServiceTestUtils.resetRateLimitStateForTests();
+      const sim = createOpenMeteoSimulator();
+      sim.install();
+      const points: Array<[number, number]> = Array.from({ length: 30 }, (_, i) => [5 + i * 0.1, 5]);
+      let done: Awaited<ReturnType<typeof service.getTodayWeatherBatch>> | null = null;
+      void service.getTodayWeatherBatch(points, { priority: 'background' }).then(value => {
+        done = value;
+      });
+      await driveUntil(() => done !== null, 300_000, 'low-cap batch');
+      expect(Object.keys(done!.results)).toHaveLength(30);
+      // Background work gets 70% of 20 = 14 weighted calls per minute.
+      expect(sim.requests.map(r => r.locations)).toEqual([14, 14, 2]);
+      for (const request of sim.requests) {
+        const windowWeight = sim.requests
+          .filter(r => r.receivedAt > request.receivedAt - 60_000 && r.receivedAt <= request.receivedAt)
+          .reduce((sum, r) => sum + r.weight, 0);
+        expect(windowWeight).toBeLessThanOrEqual(20);
+      }
+      fresh!.weatherServiceTestUtils.resetRateLimitStateForTests();
+    } finally {
+      process.env = saved;
+    }
   });
 });
 

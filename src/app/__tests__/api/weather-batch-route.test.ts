@@ -128,6 +128,19 @@ describe('GET /api/weather/batch', () => {
     expect(response.headers.get('Cache-Control')).toBe('no-store');
   });
 
+  it('marks responses that include stale rows as no-store', async () => {
+    mockWeatherService.getTodayWeatherBatch.mockResolvedValue({
+      date: TODAY,
+      results: { '1.0000,2.0000': weatherRow },
+      pending: [],
+      unavailable: [],
+      stale: ['1.0000,2.0000'],
+    });
+    const response = await GET(buildRequest(`date=${TODAY}&points=1,2`));
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+  });
+
   it('returns 500 without caching when the service throws', async () => {
     mockWeatherService.getTodayWeatherBatch.mockRejectedValue(new Error('boom'));
     const response = await GET(buildRequest(`date=${TODAY}&points=1,2`));

@@ -14,6 +14,7 @@ jest.mock('@/app/services/weatherService', () => {
     weatherService: {
       getWeatherForLocation: jest.fn(),
       getWeatherForDate: jest.fn(),
+      getWeatherForDateWithFreshness: jest.fn(),
       getWeatherForecast: jest.fn(),
     },
   };
@@ -50,7 +51,7 @@ describe('weather API validation', () => {
     expect(response.status).toBe(400);
     expect(body.success).toBe(false);
     expect(mockWeatherService.getWeatherForLocation).not.toHaveBeenCalled();
-    expect(mockWeatherService.getWeatherForDate).not.toHaveBeenCalled();
+    expect(mockWeatherService.getWeatherForDateWithFreshness).not.toHaveBeenCalled();
     expect(mockWeatherService.getWeatherForecast).not.toHaveBeenCalled();
   });
 
@@ -74,7 +75,7 @@ describe('weather API validation', () => {
 
     await expect(response.json()).resolves.toMatchObject({ success: false });
     expect(response.status).toBe(400);
-    expect(mockWeatherService.getWeatherForDate).not.toHaveBeenCalled();
+    expect(mockWeatherService.getWeatherForDateWithFreshness).not.toHaveBeenCalled();
   });
 
   it('rejects malformed forecast day counts before calling the weather service', async () => {
