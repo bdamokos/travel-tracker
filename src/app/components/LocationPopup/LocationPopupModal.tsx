@@ -32,7 +32,7 @@ interface LocationPopupModalProps {
  * Always mounted (empty until needed) so screen readers announce the message when its text changes;
  * live regions inserted together with their text are often not announced.
  */
-function WeatherUnavailableStatus({ unavailable }: { unavailable: boolean }) {
+function WeatherUnavailableStatus({ unavailable }: { unavailable: boolean }): React.JSX.Element {
   return (
     <div role="status" className="text-xs text-gray-600 dark:text-gray-300">
       {unavailable ? 'Weather is unavailable right now.' : ''}
