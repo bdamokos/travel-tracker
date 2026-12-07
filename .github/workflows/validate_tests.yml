@@ -23,7 +23,7 @@ jobs:
         uses: oven-sh/setup-bun@v1
 
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
 
       - name: Lint code
         run: bun run lint
@@ -31,29 +31,14 @@ jobs:
       - name: Build project
         run: bun run build
 
-      - name: Ensure data directories exist
-        run: |
-          mkdir -p data
-          mkdir -p data/backups
-          mkdir -p .next/standalone/data
-
-      - name: Start Next.js server
-        run: node .next/standalone/server.js &
-        env:
-          NODE_ENV: production
-
-      - name: Wait for server to be ready
-        run: |
-          timeout 30 bash -c 'until curl -f http://localhost:3000/api/health 2>/dev/null; do sleep 1; done' || echo "Server may not be fully ready, proceeding with tests"
-
+      # Jest gives every test file a throwaway TEST_DATA_DIR; the integration global setup starts its
+      # own `next dev` on a free port with a temporary data directory, so no server or ./data here.
       - name: Run unit tests
-        run: npm run test:unit
+        run: bun run test:unit
 
       - name: Run accessibility tests
-        run: npm run test:accessibility
+        run: bun run test:accessibility
 
       - name: Run integration tests
-        run: npm run test:integration
-        env:
-          TEST_API_BASE_URL: http://localhost:3000
-  
+        run: bun run test:integration
+
