@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { loadUnifiedTripData, saveUnifiedTripData } from '@/app/lib/unifiedDataService';
 import { isAdminDomain } from '@/app/lib/server-domains';
+import { requireAdminDomain } from '@/app/lib/adminRouteGuard';
 import { TripUpdate } from '@/app/types';
 
 const MAX_STORED_UPDATES = 100;
@@ -27,6 +28,10 @@ export async function GET(
   { params }: { params: Promise<{ tripId: string }> }
 ) {
   try {
+    // Unfiltered updates are for the admin editor only; public views use filterUpdatesForPublic.
+    const forbidden = await requireAdminDomain({ headers: { 'Cache-Control': 'private, no-store' } });
+    if (forbidden) return forbidden;
+
     const { tripId } = await params;
     if (!tripId) {
       return NextResponse.json({ error: 'tripId is required' }, { status: 400 });
@@ -39,7 +44,7 @@ export async function GET(
 
     return NextResponse.json(
       { updates: unified.publicUpdates || [] },
-      { headers: { 'Cache-Control': 'no-store' } }
+      { headers: { 'Cache-Control': 'private, no-store' } }
     );
   } catch (error) {
     console.error('[TripUpdatesAPI] GET error', error);

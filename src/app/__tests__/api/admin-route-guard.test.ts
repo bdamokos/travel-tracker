@@ -39,7 +39,6 @@ const PUBLIC_HANDLERS: Record<string, string> = {
   'GET /api/travel-data/list': 'Public trip picker; summary uses publicAccommodationCount only.',
   'GET /api/travel-data/[tripId]/updates/rss': 'Public RSS feed; filterUpdatesForPublic hides updates tied to private places.',
   'GET /api/wikipedia/[locationName]': 'Public popups read cached Wikipedia extracts by location name.',
-  'GET /api/travel-data/[tripId]/updates': 'TODO(lead): verify. Returns unified.publicUpdates without filterUpdatesForPublic, unlike RSS and map page.',
 };
 
 const ROUTE_ROOT = join(process.cwd(), 'src', 'app');
