@@ -20,6 +20,10 @@ export function getDataDir(): string {
     return cachedDataDir;
   }
 
+  if (!envValue && process.env.NODE_ENV === 'test') {
+    // ./data holds real user data; a test that reaches it must fail instead of writing there.
+    throw new Error('Tests must set TEST_DATA_DIR (jest.setup.js does); never use ./data.');
+  }
   const dataDir = envValue ? resolve(envValue) : join(process.cwd(), 'data');
   mkdirSync(dataDir, { recursive: true });
 
