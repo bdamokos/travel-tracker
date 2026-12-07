@@ -89,12 +89,15 @@ export function createTodayWeatherStore({
     const doFetch = fetchImpl ?? fetch;
     const pending: string[] = [];
     let retryAfterHintMs = 0;
+    // The retry window starts at the first response, not after the last of several chunks.
+    let startedAt = retry.startedAt;
     for (let i = 0; i < pointKeys.length; i += maxPointsPerRequest) {
       if (disposed) return;
       const chunk = pointKeys.slice(i, i + maxPointsPerRequest);
       try {
         const params = new URLSearchParams({ date, points: chunk.join(';') });
         const response = await doFetch(`/api/weather/batch?${params.toString()}`);
+        startedAt ??= Date.now();
         if (!response.ok || disposed) continue;
         const json = (await response.json()) as TodayWeatherBatchResponse;
         if (disposed) return;
@@ -117,7 +120,7 @@ export function createTodayWeatherStore({
       }
     }
     if (pending.length === 0 || disposed || retry.attempt >= TODAY_WEATHER_MAX_PENDING_RETRIES) return;
-    const startedAt = retry.startedAt ?? Date.now();
+    startedAt ??= Date.now();
     const remainingMs = pendingRetryWindowMs - (Date.now() - startedAt);
     if (remainingMs <= 0) return;
     const backoffMs = pendingRetryMs * 2 ** retry.attempt;

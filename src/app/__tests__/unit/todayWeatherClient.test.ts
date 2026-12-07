@@ -94,6 +94,31 @@ describe('createTodayWeatherStore', () => {
     await expect(store.whenIdle()).resolves.toBeUndefined();
   });
 
+  it('starts the retry window at the first chunk\'s response, not after the last chunk', async () => {
+    jest.useFakeTimers();
+    let call = 0;
+    const fetchImpl = jest.fn(async (url: string) => {
+      call++;
+      // Second chunk answers 40 s after the first; A stays pending throughout.
+      if (call === 2) await new Promise(resolve => setTimeout(resolve, 40_000));
+      return jsonResponse({ data: { results: {}, pending: pointsOf(url).includes(A) ? [A] : [] } });
+    });
+    const store = createTodayWeatherStore({
+      date: '2026-12-06',
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      maxPointsPerRequest: 1,
+      pendingRetryMs: 5_000,
+      pendingRetryWindowMs: 70_000
+    });
+    void store.load([A, B]);
+    await jest.advanceTimersByTimeAsync(200_000);
+    const retryTimes = fetchImpl.mock.calls.length;
+    // Retries at 45, 55 and 70 s: the window counted from the first response ends at 70 s. Counted
+    // from the last chunk (40 s) it would allow a fourth retry, at 110 s.
+    expect(retryTimes).toBe(2 + 3);
+    await expect(store.whenIdle()).resolves.toBeUndefined();
+  });
+
   it('cancels backoff retries on dispose', async () => {
     jest.useFakeTimers();
     const fetchImpl = jest.fn().mockResolvedValue(jsonResponse({ data: { results: {}, pending: [A], retryAfterMs: 5_000 } }));
