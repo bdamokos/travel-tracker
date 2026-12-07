@@ -40,6 +40,31 @@ describe('test data directory guard', () => {
     });
   });
 
+  it('ignores DATA_DIR and TRAVEL_TRACKER_DATA_DIR under Jest when TEST_DATA_DIR is missing', () => {
+    withoutDataDirEnv(() => {
+      for (const key of ['DATA_DIR', 'TRAVEL_TRACKER_DATA_DIR'] as const) {
+        process.env[key] = path.join(process.cwd(), 'data');
+        jest.isolateModules(() => {
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const { getDataDir } = require('@/app/lib/dataDirectory') as DataDirectoryModule;
+          expect(() => getDataDir()).toThrow('Tests must set TEST_DATA_DIR');
+        });
+        delete process.env[key];
+      }
+    });
+  });
+
+  it('refuses a TEST_DATA_DIR that points into ./data', () => {
+    withoutDataDirEnv(() => {
+      process.env.TEST_DATA_DIR = path.join(process.cwd(), 'data', 'nested');
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { getDataDir } = require('@/app/lib/dataDirectory') as DataDirectoryModule;
+        expect(() => getDataDir()).toThrow('Tests must set TEST_DATA_DIR');
+      });
+    });
+  });
+
   it('stops a test that loads weatherService without a data dir before it creates ./data (d3ce42c)', () => {
     const existedBefore = fs.existsSync(realDataDir);
     withoutDataDirEnv(() => {
