@@ -1,21 +1,22 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { NextRequest } from 'next/server';
 import { GET as rssGET } from '@/app/api/travel-data/[tripId]/updates/rss/route';
 import { UnifiedTripData } from '@/app/lib/dataMigration';
 
-jest.mock('@/app/lib/unifiedDataService', () => ({
-  __esModule: true,
-  loadUnifiedTripData: jest.fn(),
-}));
+// The feed reads the trip index sidecar built from the trip file, so tests write real files.
+const TRIP_ID = 'rssTrip1';
+let dataDir: string;
+let previousDataDir: string | undefined;
 
-const { loadUnifiedTripData: mockLoadUnifiedTripData } = jest.requireMock(
-  '@/app/lib/unifiedDataService'
-) as {
-  loadUnifiedTripData: jest.Mock;
+const writeTrip = (trip: UnifiedTripData): void => {
+  writeFileSync(join(dataDir, `trip-${TRIP_ID}.json`), JSON.stringify(trip));
 };
 
 const createMockTripData = (): UnifiedTripData => ({
   schemaVersion: 9,
-  id: 'trip-1',
+  id: TRIP_ID,
   title: 'Europe & Beyond',
   description: 'A <trip> feed',
   startDate: '2024-01-01T00:00:00.000Z',
@@ -60,24 +61,29 @@ const createMockTripData = (): UnifiedTripData => ({
 
 describe('Trip updates RSS route', () => {
   beforeEach(() => {
-    jest.clearAllMocks();
+    previousDataDir = process.env.TEST_DATA_DIR;
+    dataDir = mkdtempSync(join(tmpdir(), 'travel-tracker-rss-route-'));
+    process.env.TEST_DATA_DIR = dataDir;
+  });
+
+  afterEach(() => {
+    process.env.TEST_DATA_DIR = previousDataDir;
+    rmSync(dataDir, { recursive: true, force: true });
   });
 
   it('returns 404 when trip does not exist', async () => {
-    mockLoadUnifiedTripData.mockResolvedValue(null);
-
-    const request = new NextRequest('https://travel.example/api/travel-data/trip-1/updates/rss');
-    const response = await rssGET(request, { params: Promise.resolve({ tripId: 'trip-1' }) });
+    const request = new NextRequest(`https://travel.example/api/travel-data/${TRIP_ID}/updates/rss`);
+    const response = await rssGET(request, { params: Promise.resolve({ tripId: TRIP_ID }) });
 
     expect(response.status).toBe(404);
     await expect(response.json()).resolves.toEqual({ error: 'Trip not found' });
   });
 
   it('returns RSS XML with filtering and escaped output', async () => {
-    mockLoadUnifiedTripData.mockResolvedValue(createMockTripData());
+    writeTrip(createMockTripData());
 
-    const request = new NextRequest('https://travel.example/api/travel-data/trip-1/updates/rss');
-    const response = await rssGET(request, { params: Promise.resolve({ tripId: 'trip-1' }) });
+    const request = new NextRequest(`https://travel.example/api/travel-data/${TRIP_ID}/updates/rss`);
+    const response = await rssGET(request, { params: Promise.resolve({ tripId: TRIP_ID }) });
     const xml = await response.text();
 
     expect(response.status).toBe(200);
@@ -88,12 +94,12 @@ describe('Trip updates RSS route', () => {
     expect(xml).toContain('<title>Europe &amp; Beyond - Trip Updates</title>');
     expect(xml).toContain('<description>A &lt;trip&gt; feed</description>');
     expect(xml).toContain(
-      '<atom:link href="https://travel.example/api/travel-data/trip-1/updates/rss" rel="self" type="application/rss+xml"/>'
+      `<atom:link href="https://travel.example/api/travel-data/${TRIP_ID}/updates/rss" rel="self" type="application/rss+xml"/>`
     );
     expect(xml).toContain('Manual &lt;announce&gt; &amp; update');
     expect(xml).toContain('https://example.com/post?x=1&amp;y=2');
     expect(xml).toContain(
-      '<guid isPermaLink="false">https://travel.example/api/travel-data/trip-1/updates/rss#auto-1</guid>'
+      `<guid isPermaLink="false">https://travel.example/api/travel-data/${TRIP_ID}/updates/rss#auto-1</guid>`
     );
     expect(xml).not.toContain('Secret Base');
     expect(xml).not.toContain('javascript:alert(1)');
@@ -115,10 +121,10 @@ describe('Trip updates RSS route', () => {
         kind: 'manual',
       },
     ];
-    mockLoadUnifiedTripData.mockResolvedValue(tripData);
+    writeTrip(tripData);
 
-    const request = new NextRequest('https://travel.example/api/travel-data/trip-1/updates/rss');
-    const response = await rssGET(request, { params: Promise.resolve({ tripId: 'trip-1' }) });
+    const request = new NextRequest(`https://travel.example/api/travel-data/${TRIP_ID}/updates/rss`);
+    const response = await rssGET(request, { params: Promise.resolve({ tripId: TRIP_ID }) });
     const xml = await response.text();
 
     expect(response.status).toBe(200);

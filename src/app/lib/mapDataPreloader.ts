@@ -4,7 +4,7 @@ import { formatISO, isAfter } from 'date-fns';
 import { Location } from '@/app/types';
 import { wikipediaService } from '@/app/services/wikipediaService';
 import { UpstreamQuotaExhaustedError, weatherService } from '@/app/services/weatherService';
-import { listAllTrips, loadUnifiedTripData } from '@/app/lib/unifiedDataService';
+import { listTripSummaries } from '@/app/lib/tripIndex';
 import { generateWikipediaFilename } from '@/app/lib/wikipediaUtils';
 import { isValidWeatherPoint } from '@/app/lib/weatherPointKey';
 
@@ -93,33 +93,19 @@ function buildTodayWeatherKey(coords: [number, number], dayISO: string): string 
 
 export async function gatherMapLocationTargets(): Promise<LocationEnrichmentTarget[]> {
   try {
-    const trips = await listAllTrips();
+    // Trip index sidecars carry every location's name, coordinates, dates and wikipediaRef, so
+    // warm-up never parses a full trip file unless it changed since its summary was built.
+    const trips = await listTripSummaries();
     const targets: LocationEnrichmentTarget[] = [];
 
     for (const trip of trips) {
-      try {
-        const unified = await loadUnifiedTripData(trip.id);
-        if (!unified?.travelData) continue;
-
-        const tripStartDate =
-          toValidDate((unified as { startDate?: Date | string }).startDate) ||
-          toValidDate((unified.travelData as { startDate?: Date | string }).startDate);
-        const directLocations = Array.isArray(unified.travelData.locations) ? unified.travelData.locations : [];
-        const dayLocations = Array.isArray(unified.travelData.days)
-          ? unified.travelData.days.flatMap(day => {
-              const locations = (day as { locations?: Location[] }).locations;
-              return Array.isArray(locations) ? locations : [];
-            })
-          : [];
-
-        for (const loc of [...directLocations, ...dayLocations]) {
-          const normalized = normalizeLocationForEnrichment(loc, tripStartDate);
-          if (normalized) {
-            targets.push({ tripId: trip.id, location: normalized });
-          }
+      if (!trip.hasTravel) continue;
+      const tripStartDate = toValidDate(trip.startDate);
+      for (const loc of trip.locations) {
+        const normalized = normalizeLocationForEnrichment(loc as unknown as Location, tripStartDate);
+        if (normalized) {
+          targets.push({ tripId: trip.id, location: normalized });
         }
-      } catch (error) {
-        console.warn('[MapPrecalc] Failed to collect locations for trip %s:', trip.id, error);
       }
     }
 

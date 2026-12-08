@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { loadUnifiedTripData } from '@/app/lib/unifiedDataService';
-import { filterUpdatesForPublic } from '@/app/lib/updateFilters';
+import { buildTripEtag, getTripSummary, ifNoneMatchSatisfied, statTripFile } from '@/app/lib/tripIndex';
 import { TripUpdate, TripUpdateLink } from '@/app/types';
 
 const RSS_CACHE_CONTROL = 'public, max-age=300, stale-while-revalidate=3600';
+// Bump when the feed markup changes so validators from older builds stop matching.
+const RSS_FORMAT_VERSION = 'rss-v1';
 const XML_INVALID_CHARS = /[^\u0009\u000A\u000D\u0020-\uD7FF\uE000-\uFFFD]/g;
 
 const isValidHttpUrl = (url: string): boolean => {
@@ -107,6 +108,15 @@ const buildRssXml = ({
   ].join('');
 };
 
+const isNotModified = (request: NextRequest, etag: string, lastModified: Date): boolean => {
+  const ifNoneMatch = request.headers.get('if-none-match');
+  if (ifNoneMatch) {
+    return ifNoneMatchSatisfied(ifNoneMatch, etag);
+  }
+  const ifModifiedSince = parseDate(request.headers.get('if-modified-since'));
+  return ifModifiedSince !== null && lastModified.getTime() <= ifModifiedSince.getTime();
+};
+
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ tripId: string }> }
@@ -117,23 +127,39 @@ export async function GET(
       return NextResponse.json({ error: 'tripId is required' }, { status: 400 });
     }
 
-    const unified = await loadUnifiedTripData(tripId);
-    if (!unified) {
+    // Validators come from the trip file's stat, so unchanged feeds answer 304 without reading it.
+    const version = await statTripFile(tripId);
+    if (!version) {
       return NextResponse.json({ error: 'Trip not found' }, { status: 404 });
     }
 
-    const locations = unified.travelData?.locations || [];
-    const routes = unified.travelData?.routes || [];
-    const updates = filterUpdatesForPublic(unified.publicUpdates || [], locations, routes);
-    const fallbackDate = parseDate(unified.updatedAt) || new Date();
-
     const origin = request.nextUrl.origin;
+    const lastModifiedDate = new Date(Math.floor(version.mtimeMs / 1000) * 1000);
+    const validatorHeaders = {
+      'Cache-Control': RSS_CACHE_CONTROL,
+      ETag: buildTripEtag(version, RSS_FORMAT_VERSION, origin),
+      'Last-Modified': lastModifiedDate.toUTCString(),
+    };
+
+    if (isNotModified(request, validatorHeaders.ETag, lastModifiedDate)) {
+      return new NextResponse(null, { status: 304, headers: validatorHeaders });
+    }
+
+    // The trip index summary holds the already-filtered public updates (no full trip parse).
+    const summary = await getTripSummary(tripId);
+    if (!summary) {
+      return NextResponse.json({ error: 'Trip not found' }, { status: 404 });
+    }
+
+    const updates = summary.rssUpdates;
+    const fallbackDate = parseDate(summary.updatedAt) || lastModifiedDate;
+
     const encodedTripId = encodeURIComponent(tripId);
     const mapUrl = `${origin}/map/${encodedTripId}`;
     const feedUrl = `${origin}/api/travel-data/${encodedTripId}/updates/rss`;
-    const feedTitle = `${unified.title} - Trip Updates`;
+    const feedTitle = `${summary.title} - Trip Updates`;
     const feedDescription =
-      unified.description?.trim() || `Latest public trip updates for ${unified.title}.`;
+      summary.description?.trim() || `Latest public trip updates for ${summary.title}.`;
 
     const rss = buildRssXml({
       title: feedTitle,
@@ -147,7 +173,7 @@ export async function GET(
     return new NextResponse(rss, {
       headers: {
         'Content-Type': 'application/rss+xml; charset=utf-8',
-        'Cache-Control': RSS_CACHE_CONTROL,
+        ...validatorHeaders,
       },
     });
   } catch (error) {

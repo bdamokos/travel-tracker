@@ -5,15 +5,10 @@
 const nextConfig = {
   reactStrictMode: true,
   output: 'standalone',
-  // Allow loading map tiles from OpenStreetMap
+  // No next/image usage: keep /_next/image from acting as a public remote-image transcoding proxy
+  // (Leaflet loads OSM tiles directly in the browser).
   images: {
-    remotePatterns: [
-      {
-        protocol: 'https',
-        hostname: 'tile.openstreetmap.org',
-        pathname: '/**',
-      },
-    ],
+    unoptimized: true,
   },
   async headers() {
     return [

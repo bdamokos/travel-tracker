@@ -1,6 +1,6 @@
 import { Metadata } from 'next';
 import Link from 'next/link';
-import { listAllTrips, loadUnifiedTripData } from '@/app/lib/unifiedDataService';
+import { listAllTrips } from '@/app/lib/unifiedDataService';
 import { formatUtcDate } from '@/app/lib/dateUtils';
 
 // Force dynamic rendering to ensure trip list is always current
@@ -23,32 +23,20 @@ export const metadata: Metadata = {
 
 async function getTravelMaps(): Promise<TravelMap[]> {
   try {
+    // Index sidecars: no trip file is parsed unless it changed since its summary was built.
     const trips = await listAllTrips();
-    const travelTrips = trips.filter(trip => trip.hasTravel);
-    
-    const maps: TravelMap[] = [];
-    
-    for (const trip of travelTrips) {
-      try {
-        const fullData = await loadUnifiedTripData(trip.id);
-        if (fullData && fullData.travelData) {
-          maps.push({
-            id: trip.id,
-            title: trip.title || 'Untitled Journey',
-            description: fullData.description || '',
-            startDate: trip.startDate,
-            endDate: trip.endDate,
-            createdAt: trip.createdAt,
-            locationCount: fullData.travelData.locations?.length || 0,
-          });
-        }
-      } catch (error) {
-        console.error(`Error reading trip ${trip.id}:`, error);
-      }
-    }
-    
-    // Sort by creation date (newest first)
-    return maps.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    return trips
+      .filter(trip => trip.hasTravel)
+      .map(trip => ({
+        id: trip.id,
+        title: trip.title || 'Untitled Journey',
+        description: trip.description || '',
+        startDate: trip.startDate,
+        endDate: trip.endDate,
+        createdAt: trip.createdAt,
+        locationCount: trip.travelLocationCount,
+      }));
   } catch (error) {
     console.error('Error loading travel maps:', error);
     return [];

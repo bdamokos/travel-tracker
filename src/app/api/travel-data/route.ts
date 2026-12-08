@@ -14,11 +14,14 @@ import {
 import { normalizeTransportationType } from '@/app/lib/routeUtils';
 import type { TravelData } from '@/app/types';
 import { parseDateAsLocalDay } from '@/app/lib/localDateUtils';
+import { buildTripEtag, ifNoneMatchSatisfied, statTripFile } from '@/app/lib/tripIndex';
 
 const DEBUG_TRAVEL_DATA = process.env.DEBUG_TRAVEL_DATA === 'true';
 const PUBLIC_TRAVEL_DATA_CACHE_CONTROL = 'public, max-age=0, s-maxage=86400, stale-while-revalidate=604800';
 const PRIVATE_TRAVEL_DATA_CACHE_CONTROL = 'no-store';
 const SAFE_TRIP_ID_PATTERN = /^[A-Za-z0-9]+$/;
+// Bump when the GET response shape or privacy filtering changes so older validators stop matching.
+const TRAVEL_DATA_ETAG_VERSION = 'travel-data-v1';
 
 type RouteSegmentPayload = {
   from: string;
@@ -212,6 +215,25 @@ export async function GET(request: NextRequest) {
       );
     }
     
+    const host = request.headers.get('host');
+    const isAdmin = isAdminHost(host);
+    const cacheControl = isAdmin
+      ? PRIVATE_TRAVEL_DATA_CACHE_CONTROL
+      : PUBLIC_TRAVEL_DATA_CACHE_CONTROL;
+
+    // The response depends only on the trip file and the host mode, so the file's stat is a
+    // validator: unchanged trips answer 304 before the file is read or parsed.
+    const version = await statTripFile(id);
+    const etag = version
+      ? buildTripEtag(version, TRAVEL_DATA_ETAG_VERSION, isAdmin ? 'admin' : 'public')
+      : null;
+    if (etag && ifNoneMatchSatisfied(request.headers.get('if-none-match'), etag)) {
+      return new NextResponse(null, {
+        status: 304,
+        headers: { 'Cache-Control': cacheControl, ETag: etag }
+      });
+    }
+
     // Use unified data service
     const unifiedData = await loadUnifiedTripData(id);
     
@@ -249,7 +271,6 @@ export async function GET(request: NextRequest) {
     };
     
     // Apply server-side privacy filtering based on domain
-    const host = request.headers.get('host');
     const filteredData = filterTravelDataForServer(travelData, host);
     
     if (DEBUG_TRAVEL_DATA && filteredData.routes) {
@@ -259,13 +280,10 @@ export async function GET(request: NextRequest) {
       });
     }
     
-    const cacheControl = isAdminHost(host)
-      ? PRIVATE_TRAVEL_DATA_CACHE_CONTROL
-      : PUBLIC_TRAVEL_DATA_CACHE_CONTROL;
-
     return NextResponse.json(filteredData, {
       headers: {
-        'Cache-Control': cacheControl
+        'Cache-Control': cacheControl,
+        ...(etag ? { ETag: etag } : {})
       }
     });
   } catch (error) {
