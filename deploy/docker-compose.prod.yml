@@ -2,15 +2,35 @@
 # Compose's default (the DEPLOY_PATH folder, or COMPOSE_PROJECT_NAME): the travel-data volume is
 # named after it. TRAVEL_TRACKER_IMAGE is the digest-pinned image deploy.sh resolved (recorded in
 # .deployed-image).
+#
+# Two lifecycles, chosen by DEPLOY_MODE in .env (remote-deploy.sh passes it as the Compose profile):
+# - always-on (default): the admin and embed containers run permanently on ADMIN_PORT/EMBED_PORT.
+# - scale-to-zero: one container serves both hostnames (admin vs public is decided by the Host
+#   header) on BACKEND_PORT. It is created stopped; systemd socket units own ADMIN_PORT/EMBED_PORT
+#   and start it on the first connection (see SCALE-TO-ZERO.md).
+
+x-app: &app
+  image: ${TRAVEL_TRACKER_IMAGE:?set by deploy/remote-deploy.sh to a digest-pinned image}
+  volumes:
+    - travel-data:/app/data
+
+x-always-on-healthcheck: &always-on-healthcheck
+  # Use 127.0.0.1 (not localhost): glibc/Alpine often resolve localhost to ::1 first; Next
+  # listens on 0.0.0.0 (IPv4 only), so ::1 checks fail and Docker marks the container unhealthy.
+  test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3000/api/health"]
+  # Every 5 minutes is enough on the Pi; the 2-minute start period covers a cold Next start.
+  interval: 5m
+  timeout: 10s
+  retries: 3
+  start_period: 2m
 
 services:
   travel-tracker-admin:
-    image: ${TRAVEL_TRACKER_IMAGE:?set by deploy/remote-deploy.sh to a digest-pinned image}
+    <<: *app
+    profiles: ["always-on"]
     container_name: travel-tracker-admin
     ports:
       - "127.0.0.1:${ADMIN_PORT:-3001}:3000"
-    volumes:
-      - travel-data:/app/data
     environment:
       - NODE_ENV=production
       - NEXT_PUBLIC_APP_MODE=admin
@@ -24,23 +44,16 @@ services:
     restart: unless-stopped
     networks:
       - travel-network
-    healthcheck:
-      # Use 127.0.0.1 (not localhost): glibc/Alpine often resolve localhost to ::1 first; Next
-      # listens on 0.0.0.0 (IPv4 only), so ::1 checks fail and Docker marks the container unhealthy.
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3000/api/health"]
-      # Every 5 minutes is enough on the Pi; the 2-minute start period covers a cold Next start.
-      interval: 5m
-      timeout: 10s
-      retries: 3
-      start_period: 2m
-    
+    # Bounds a render burst so it swaps this app, not the rest of the shared Pi.
+    mem_limit: 1g
+    healthcheck: *always-on-healthcheck
+
   travel-tracker-embed:
-    image: ${TRAVEL_TRACKER_IMAGE:?set by deploy/remote-deploy.sh to a digest-pinned image}
+    <<: *app
+    profiles: ["always-on"]
     container_name: travel-tracker-embed
     ports:
       - "127.0.0.1:${EMBED_PORT:-3002}:3000"
-    volumes:
-      - travel-data:/app/data
     environment:
       - NODE_ENV=production
       - NEXT_PUBLIC_APP_MODE=embed
@@ -52,15 +65,45 @@ services:
     restart: unless-stopped
     networks:
       - travel-network
+    # The startup map preloader peaked at 0.8-0.9 GB here; the limit sits above it.
+    mem_limit: 1g
+    healthcheck: *always-on-healthcheck
+
+  travel-tracker:
+    <<: *app
+    profiles: ["scale-to-zero"]
+    container_name: ${TT_CONTAINER_NAME:-travel-tracker}
+    # Docker's default bridge: the app talks to no other container, and a project network would
+    # need one more subnet from the host's address pools (exhausted on the shared Pi).
+    network_mode: bridge
+    # Only the socket proxies connect here; cloudflared keeps using ADMIN_PORT/EMBED_PORT.
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-13028}:3000"
+    environment:
+      - NODE_ENV=production
+      # No warm-up on every wake: weather and Wikipedia come from the file caches and on-demand fetches.
+      - DISABLE_MAP_PREFETCH=true
+      - NEXT_PUBLIC_ADMIN_DOMAIN=${ADMIN_DOMAIN}
+      - NEXT_PUBLIC_EMBED_DOMAIN=${EMBED_DOMAIN}
+      - ADMIN_DOMAIN=${ADMIN_DOMAIN}
+      - EMBED_DOMAIN=${EMBED_DOMAIN}
+      - INSTAGRAM_APP_ID=${INSTAGRAM_APP_ID}
+    # systemd starts and stops it; Docker must never bring it back on its own (daemon restart, boot).
+    restart: "no"
+    # No Docker healthcheck: the unit's ExecStartPost waits for /api/health instead, and a periodic
+    # exec would only keep the process warm.
     healthcheck:
-      # Use 127.0.0.1 (not localhost): glibc/Alpine often resolve localhost to ::1 first; Next
-      # listens on 0.0.0.0 (IPv4 only), so ::1 checks fail and Docker marks the container unhealthy.
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3000/api/health"]
-      # Every 5 minutes is enough on the Pi; the 2-minute start period covers a cold Next start.
-      interval: 5m
-      timeout: 10s
-      retries: 3
-      start_period: 2m
+      disable: true
+    stop_grace_period: 15s
+    # Without the preloader one process stays well below this; a full-trip render burst swaps
+    # inside the container's own limit instead of pushing the shared host into swap.
+    mem_limit: ${TT_MEM_LIMIT:-768m}
+    mem_reservation: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   travel-data:

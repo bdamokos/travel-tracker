@@ -22,6 +22,15 @@
 #   remote-deploy.sh restart                       start the recorded deployed image (no history change)
 #   remote-deploy.sh data-path                   print the resolved data directory
 #   remote-deploy.sh logs                        follow service logs
+#   remote-deploy.sh status                      show the mode, units and containers
+#   remote-deploy.sh install-units               (re)install the scale-to-zero systemd user units
+#   remote-deploy.sh uninstall-units             stop, disable and remove them
+#
+# DEPLOY_MODE in .env picks the lifecycle (see SCALE-TO-ZERO.md):
+#   always-on (default)  the admin and embed containers run permanently on ADMIN_PORT/EMBED_PORT
+#   scale-to-zero        systemd user sockets hold ADMIN_PORT/EMBED_PORT and start one container
+#                        (BACKEND_PORT) on the first connection; it stops again after the idle time
+# The units are systemd --user units of the deploy user (lingering on), so no step needs sudo.
 # ==============================================================================
 
 set -eo pipefail
@@ -41,7 +50,13 @@ export IMAGE_REGISTRY
 IMAGE_REPO="${IMAGE_REGISTRY}:5010/${IMAGE_NAME:-travel-tracker}"
 IMAGE_TAG=${IMAGE_TAG:-latest}
 
-compose() {
+DEPLOY_MODE=${DEPLOY_MODE:-always-on}
+case "$DEPLOY_MODE" in
+    always-on|scale-to-zero) ;;
+    *) echo "❌ DEPLOY_MODE must be always-on or scale-to-zero (got '$DEPLOY_MODE')." >&2; exit 1 ;;
+esac
+
+compose_with() {
     if ! docker compose version >/dev/null 2>&1; then
         echo "❌ Docker Compose v2 ('docker compose') is required on the deployment host." >&2
         exit 1
@@ -49,17 +64,143 @@ compose() {
     docker compose -f docker-compose.prod.yml "$@"
 }
 
-# `down` ignores the image, but the compose file requires TRAVEL_TRACKER_IMAGE to be set.
+# Services of the current DEPLOY_MODE (each mode is a Compose profile).
+compose() {
+    compose_with --profile "$DEPLOY_MODE" "$@"
+}
+
+fail() {
+    echo "❌ $*" >&2
+    exit 1
+}
+
+# --- scale-to-zero: systemd user units ----------------------------------------------------------
+# SSH sessions get XDG_RUNTIME_DIR from pam_systemd; set it for other non-login shells too.
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+UNIT_PREFIX=${UNIT_PREFIX:-travel-tracker}
+UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+TT_CONTAINER_NAME=${TT_CONTAINER_NAME:-travel-tracker}
+BACKEND_PORT=${BACKEND_PORT:-13028}
+READY_TIMEOUT=${READY_TIMEOUT:-90}
+export TT_CONTAINER_NAME BACKEND_PORT
+UNITS="$UNIT_PREFIX.service $UNIT_PREFIX-admin.socket $UNIT_PREFIX-admin-proxy.service $UNIT_PREFIX-public.socket $UNIT_PREFIX-public-proxy.service"
+SOCKETS="$UNIT_PREFIX-admin.socket $UNIT_PREFIX-public.socket"
+
+units_installed() {
+    [ -f "$UNIT_DIR/$UNIT_PREFIX.service" ]
+}
+
+socket_proxyd_path() {
+    local candidate
+    for candidate in /lib/systemd/systemd-socket-proxyd /usr/lib/systemd/systemd-socket-proxyd; do
+        if [ -x "$candidate" ]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# render_unit TEMPLATE TARGET [ROLE LISTEN IDLE]
+render_unit() {
+    sed -e "s|@PREFIX@|$UNIT_PREFIX|g" \
+        -e "s|@CONTAINER@|$TT_CONTAINER_NAME|g" \
+        -e "s|@BACKEND_PORT@|$BACKEND_PORT|g" \
+        -e "s|@DEPLOY_PATH@|$PWD|g" \
+        -e "s|@DOCKER@|$DOCKER_BIN|g" \
+        -e "s|@SOCKET_PROXYD@|$SOCKET_PROXYD|g" \
+        -e "s|@READY_TIMEOUT@|$READY_TIMEOUT|g" \
+        -e "s|@START_TIMEOUT@|$((READY_TIMEOUT + 30))|g" \
+        -e "s|@ROLE@|${3:-}|g" \
+        -e "s|@LISTEN@|${4:-}|g" \
+        -e "s|@IDLE@|${5:-}|g" \
+        "systemd/$1" > "$2.tmp"
+    mv "$2.tmp" "$2"
+}
+
+# Everything install_units needs; prepare checks it before stopping anything.
+units_preflight() {
+    [ -f systemd/app.service.in ] || fail "The systemd/ templates are missing in $PWD; deploy.sh copies them."
+    if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != "yes" ]; then
+        fail "User units need lingering to run without a login session. Run once: sudo loginctl enable-linger $(id -un)"
+    fi
+    case "$READY_TIMEOUT" in ''|*[!0-9]*) fail "READY_TIMEOUT must be a number of seconds." ;; esac
+    DOCKER_BIN=$(command -v docker) || fail "docker is not on PATH."
+    SOCKET_PROXYD=$(socket_proxyd_path) || fail "systemd-socket-proxyd was not found (systemd 246+ ships it)."
+    command -v curl >/dev/null || fail "curl is required for the readiness gate."
+}
+
+install_units() {
+    units_preflight
+    mkdir -p "$UNIT_DIR"
+    echo "🧩 Installing the $UNIT_PREFIX units in $UNIT_DIR..."
+    render_unit app.service.in "$UNIT_DIR/$UNIT_PREFIX.service"
+    render_unit listener.socket.in "$UNIT_DIR/$UNIT_PREFIX-admin.socket" admin "127.0.0.1:${ADMIN_PORT:-3001}"
+    render_unit proxy.service.in "$UNIT_DIR/$UNIT_PREFIX-admin-proxy.service" admin "" "${ADMIN_IDLE_TIME:-30min}"
+    render_unit listener.socket.in "$UNIT_DIR/$UNIT_PREFIX-public.socket" public "127.0.0.1:${EMBED_PORT:-3002}"
+    render_unit proxy.service.in "$UNIT_DIR/$UNIT_PREFIX-public-proxy.service" public "" "${PUBLIC_IDLE_TIME:-10min}"
+    systemctl --user daemon-reload
+    # shellcheck disable=SC2086
+    systemctl --user enable $SOCKETS >/dev/null 2>&1
+}
+
+stop_units() {
+    units_installed || return 0
+    echo "⏹️  Stopping the $UNIT_PREFIX sockets and container unit..."
+    # shellcheck disable=SC2086
+    systemctl --user stop $UNITS
+}
+
+uninstall_units() {
+    units_installed || { echo "No $UNIT_PREFIX units in $UNIT_DIR."; return 0; }
+    stop_units
+    # shellcheck disable=SC2086
+    systemctl --user disable $SOCKETS >/dev/null 2>&1 || true
+    for unit in $UNITS; do rm -f "$UNIT_DIR/$unit"; done
+    systemctl --user daemon-reload
+    # shellcheck disable=SC2086
+    systemctl --user reset-failed $UNITS >/dev/null 2>&1 || true
+    echo "🧹 Removed the $UNIT_PREFIX units."
+}
+
+start_units() {
+    install_units
+    # shellcheck disable=SC2086
+    systemctl --user reset-failed $UNITS >/dev/null 2>&1 || true
+    # shellcheck disable=SC2086
+    systemctl --user start $SOCKETS
+    # Wake the app through the public socket, as cloudflared would.
+    local url="http://127.0.0.1:${EMBED_PORT:-3002}/api/health"
+    echo "🩺 Waking the app through $url..."
+    if ! curl -fsS -o /dev/null --max-time $((READY_TIMEOUT + 30)) "$url"; then
+        # shellcheck disable=SC2086
+        systemctl --user --no-pager status $UNITS || true
+        fail "The app did not answer through the socket units."
+    fi
+    echo "✅ Answered; it stops again after ${PUBLIC_IDLE_TIME:-10min} without connections."
+}
+
+# `down` ignores the image, but the compose file requires TRAVEL_TRACKER_IMAGE to be set. Stops the
+# units and the services of both modes, so switching DEPLOY_MODE never leaves the other one running.
 stop_services() {
     echo "⏹️  Stopping running services..."
-    TRAVEL_TRACKER_IMAGE=${1:-unused-by-down} compose down
+    stop_units
+    TRAVEL_TRACKER_IMAGE=${1:-unused-by-down} compose_with --profile always-on --profile scale-to-zero down
 }
 
 start_services() {
-    echo "▶️  Starting services on $1..."
-    TRAVEL_TRACKER_IMAGE=$1 compose up -d
+    if [ "$DEPLOY_MODE" = scale-to-zero ]; then
+        echo "▶️  Creating the container on $1 (systemd starts it on demand)..."
+        TRAVEL_TRACKER_IMAGE=$1 compose up --no-start
+        start_units
+    else
+        # Sockets left from scale-to-zero would hold the ports, and come back at boot.
+        if units_installed; then uninstall_units; fi
+        echo "▶️  Starting services on $1..."
+        TRAVEL_TRACKER_IMAGE=$1 compose up -d
+    fi
     echo "📊 Services status:"
-    TRAVEL_TRACKER_IMAGE=$1 compose ps
+    TRAVEL_TRACKER_IMAGE=$1 compose ps -a
 }
 
 recorded_image() {
@@ -89,11 +230,6 @@ remove_superseded_images() {
 }
 
 LOCK_DIR=.deploy.lock
-
-fail() {
-    echo "❌ $*" >&2
-    exit 1
-}
 
 lock_owner() {
     recorded_image "$LOCK_DIR/run"
@@ -129,6 +265,7 @@ case "${1:-}" in
         acquire_lock "${3:-}"
         # Release the lock if preparation fails; deploy.sh releases it for later failures.
         trap '[ $? -eq 0 ] || rm -rf "$LOCK_DIR"' EXIT
+        if [ "$DEPLOY_MODE" = scale-to-zero ]; then units_preflight; fi
         mkdir -p "$DATA_PATH"
         current=$(recorded_image .deployed-image)
         previous=$(recorded_image .deployed-image.previous)
@@ -171,6 +308,7 @@ case "${1:-}" in
         echo ""
         echo "🌐 Admin Interface: http://127.0.0.1:${ADMIN_PORT:-3001} (via Cloudflare Tunnel/Access)"
         echo "🌐 Embed Interface: http://127.0.0.1:${EMBED_PORT:-3002} (via Cloudflare Tunnel)"
+        echo "⚙️  Mode: $DEPLOY_MODE"
         echo "💾 Data is persisted at: $DATA_PATH"
         ;;
     release)
@@ -197,8 +335,26 @@ case "${1:-}" in
     logs)
         TRAVEL_TRACKER_IMAGE=$(recorded_image .deployed-image) compose logs -f
         ;;
+    status)
+        echo "⚙️  Mode: $DEPLOY_MODE"
+        if units_installed; then
+            # shellcheck disable=SC2086
+            systemctl --user --no-pager list-units --all $UNITS
+        fi
+        TRAVEL_TRACKER_IMAGE=$(recorded_image .deployed-image) \
+            compose_with --profile always-on --profile scale-to-zero ps -a
+        ;;
+    install-units)
+        refuse_during_deploy
+        install_units
+        echo "Installed and enabled. 'restart' or the next deploy starts the sockets (DEPLOY_MODE=scale-to-zero)."
+        ;;
+    uninstall-units)
+        refuse_during_deploy
+        uninstall_units
+        ;;
     *)
-        echo "Usage: $0 prepare latest|rollback RUN | start RUN | release RUN | stop | restart | data-path | logs" >&2
+        echo "Usage: $0 prepare latest|rollback RUN | start RUN | release RUN | stop | restart | data-path | logs | status | install-units | uninstall-units" >&2
         exit 2
         ;;
 esac

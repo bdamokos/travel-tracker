@@ -21,7 +21,8 @@
 #                          ./deploy.sh --rollback
 #
 # The host runs docker-compose.prod.yml with Docker Compose v2 (`docker compose`), pinned to an
-# image digest; the host-side steps live in remote-deploy.sh.
+# image digest; the host-side steps live in remote-deploy.sh. DEPLOY_MODE in .env chooses always-on
+# containers (default) or scale-to-zero behind systemd socket units (SCALE-TO-ZERO.md).
 #
 # ==============================================================================
 
@@ -217,8 +218,11 @@ echo "📋 Deploying Travel Tracker to $PI_USER@$PI_HOST..."
 
 # Copy deployment files to Pi
 echo "📦 Copying deployment files to Pi..."
-run_ssh "mkdir -p $DEPLOY_PATH"
+run_ssh "mkdir -p $DEPLOY_PATH/systemd"
 run_scp docker-compose.prod.yml remote-deploy.sh .env "$PI_USER@$PI_HOST:$DEPLOY_PATH/"
+# Scale-to-zero unit templates (used when DEPLOY_MODE=scale-to-zero; see SCALE-TO-ZERO.md)
+run_scp systemd/app.service.in systemd/listener.socket.in systemd/proxy.service.in systemd/wait-ready.sh \
+    "$PI_USER@$PI_HOST:$DEPLOY_PATH/systemd/"
 
 # Resolve the image digest and stop the running services on the Pi
 echo "🔄 Running deployment on Pi..."
@@ -307,7 +311,11 @@ fi
 
 echo ""
 echo "✅ Deployment completed successfully!"
-echo "🖥️  Services are now running on your Pi at $PI_HOST"
+if [ "${DEPLOY_MODE:-always-on}" = scale-to-zero ]; then
+    echo "🖥️  Deployed to $PI_HOST in scale-to-zero mode: the app starts on the first request."
+else
+    echo "🖥️  Services are now running on your Pi at $PI_HOST"
+fi
 
 # Follow logs if requested
 if [ "$FOLLOW_LOGS" = true ]; then
