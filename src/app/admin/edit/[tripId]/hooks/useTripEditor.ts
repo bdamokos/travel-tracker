@@ -610,7 +610,9 @@ export function useTripEditor(tripId: string | null) {
         try {
           setAutoSaving(true);
           const success = await autoSaveTravelData();
-          if (success) {
+          // Edits made while this save was in flight are still unsaved: keep the flag (and the
+          // service-worker reload hold) until the save that includes them completes.
+          if (success && currentTravelDataRef.current === travelData) {
             setHasUnsavedChanges(false); // Mark as saved
           }
           setAutoSaving(false);
@@ -995,7 +997,9 @@ export function useTripEditor(tripId: string | null) {
       
       if (response.ok) {
         const result = await response.json();
-        setHasUnsavedChanges(false); // Mark as saved
+        if (currentTravelDataRef.current === travelData) {
+          setHasUnsavedChanges(false); // Mark as saved
+        }
         const savedId: string | undefined = result.id;
         const savedTravelData = savedId && savedId !== travelData.id ? { ...travelData, id: savedId } : travelData;
         lastSavedTravelDataRef.current = snapshotTravelData(savedTravelData);

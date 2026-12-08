@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { getMapUrl } from '@/app/lib/domains';
 import { Location, InstagramPost, BlogPost, TikTokPost, TravelRoute, TravelData, Accommodation, Transportation } from '@/app/types';
 import { cleanupExpenseLinks, reassignExpenseLinks, LinkedExpense } from '@/app/lib/costLinkCleanup';
@@ -40,6 +40,13 @@ export function useShadowTripEditor(tripId: string) {
   const [costData, setCostData] = useState<CostTrackingData | null>(null);
   const [travelLookup, setTravelLookup] = useState<ExpenseTravelLookup | null>(null);
   const [accommodations, setAccommodations] = useState<Accommodation[]>([]);
+  const latestEditsRef = useRef<{ travelData: TravelData | null; accommodations: Accommodation[] }>({
+    travelData: null,
+    accommodations: []
+  });
+  useEffect(() => {
+    latestEditsRef.current = { travelData, accommodations };
+  }, [travelData, accommodations]);
   
   const [currentLocation, setCurrentLocation] = useState<Partial<Location>>({
     name: '',
@@ -351,7 +358,13 @@ export function useShadowTripEditor(tripId: string) {
           throw new Error('Failed to save shadow data');
         }
 
-        setHasUnsavedChanges(false);
+        // Edits made while this save was in flight are still unsaved.
+        if (
+          latestEditsRef.current.travelData === travelData &&
+          latestEditsRef.current.accommodations === accommodations
+        ) {
+          setHasUnsavedChanges(false);
+        }
         showNotification('Shadow data saved successfully', 'success');
         
       } catch (error) {

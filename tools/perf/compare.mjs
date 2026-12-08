@@ -71,6 +71,9 @@ export function extractMetrics(result, { browserLoads = ['cold', 'warm'] } = {})
         add(`data.${name}.${load}.wireDownBytes`, 'data', true, 'B', `${name} ${load}: bytes to browser (wire, until 5 s quiet)`, l.wireDownBytes, 1);
         add(`data.${name}.${load}.wireDownBytesAtSettle`, 'data', false, 'B', `${name} ${load}: bytes to browser at settle`, l.wireDownBytesAtSettle);
         add(`data.${name}.${load}.wireRequests`, 'data', false, '', `${name} ${load}: requests (wire)`, l.wireRequests);
+        if (l.timeouts != null || l.brokenPages != null) {
+          add(`browser.${name}.${load}.failedLoads`, 'browser', false, '', `${name} ${load}: failed loads (timeouts + broken pages)`, (l.timeouts || 0) + (l.brokenPages || 0));
+        }
         add(`data.${name}.${load}.pageFirstPartyEncodedBytes`, 'data', false, 'B', `${name} ${load}: page first-party encoded bytes (CDP)`, l.pageFirstPartyEncodedBytes);
       }
     }
@@ -128,13 +131,20 @@ export function compare(baseRes, candRes, { target = 0.4, browserLoads = ['cold'
     if (scored && Number.isFinite(ratio) && ratio > 0) ratios[b.dimension].push(ratio);
     rows.push({ key, dimension: b.dimension, scored, label: b.label, b, c, ratio, pct: (ratio - 1) * 100, noisy, negligible });
   }
+  // A candidate page that times out or breaks where the baseline did not would otherwise "win" on
+  // fewer bytes and less work; such failures fail the browser and data dimensions outright.
+  const failures = Object.entries(cand)
+    .filter(([key]) => key.endsWith('.failedLoads'))
+    .filter(([key, c]) => c.max > (base[key]?.max ?? 0))
+    .map(([key, c]) => `${key.replace(/^browser\./, '').replace(/\.failedLoads$/, '')} (${c.max} vs ${base[key]?.max ?? 0})`);
   const scores = {};
   for (const d of DIMENSIONS) {
     if (!ratios[d].length) continue;
     const score = geomean(ratios[d]);
-    scores[d] = { score, improvement: 1 - score, n: ratios[d].length, pass: 1 - score >= target };
+    const failed = failures.length > 0 && d !== 'pi';
+    scores[d] = { score, improvement: 1 - score, n: ratios[d].length, pass: !failed && 1 - score >= target, ...(failed ? { failures } : {}) };
   }
-  return { rows, scores, target, missing: Object.keys(base).filter(k => !cand[k] && base[k].scored) };
+  return { rows, scores, target, failures, missing: Object.keys(base).filter(k => !cand[k] && base[k].scored) };
 }
 
 function envNotes(res, name) {
@@ -170,6 +180,7 @@ export function renderMarkdown(baseRes, candRes, result, { showAll = false } = {
     }
     lines.push('');
   }
+  if (result.failures?.length) lines.push(`FAIL: candidate loads failed more often than the baseline: ${result.failures.join(', ')}`, '');
   if (result.missing.length) lines.push(`Missing in candidate (not scored): ${result.missing.join(', ')}`, '');
   const notes = [...envNotes(baseRes, 'baseline'), ...envNotes(candRes, 'candidate')];
   const bh = baseRes.server?.harnessVersion ?? baseRes.meta?.harnessVersion;

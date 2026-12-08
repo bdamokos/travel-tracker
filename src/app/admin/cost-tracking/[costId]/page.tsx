@@ -370,7 +370,8 @@ export default function CostTrackingPage() {
         try {
           setAutoSaving(true);
           const success = await autoSaveCostData();
-          if (success) {
+          // Edits made while this save was in flight are still unsaved.
+          if (success && currentCostDataRef.current === costData) {
             setHasUnsavedChanges(false);
           }
           setAutoSaving(false);

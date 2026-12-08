@@ -234,6 +234,10 @@ async function startDocker({ appDir, dataDir, mode, port, logPath, disablePrefet
     stop: async () => {
       await sampler.stop();
       try { writeFileSync(logPath, await execFileText('docker', ['logs', name]).catch(e => `${e.stdout || ''}${e.stderr || ''}`)); } catch { /* ignore */ }
+      // On Linux the image's user (nextjs, uid 1001) owns what it created in the bind-mounted data
+      // dir, so the host user could not delete it afterwards. Open it up from inside before removal.
+      await execFileText('docker', ['exec', name, 'chmod', '-R', 'a+rwX', '/app/data']).catch(() =>
+        execFileText('docker', ['run', '--rm', '--user', '0', '--entrypoint', 'chmod', '-v', `${dataDir}:/app/data`, docker.image, '-R', 'a+rwX', '/app/data']).catch(() => {}));
       await execFileText('docker', ['rm', '-f', name]).catch(() => {});
     }
   };
