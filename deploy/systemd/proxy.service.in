@@ -1,0 +1,11 @@
+# Rendered by remote-deploy.sh install-units; edit the template in the repo, not the installed copy.
+[Unit]
+Description=Travel Tracker @ROLE@ proxy to 127.0.0.1:@BACKEND_PORT@ (exits after @IDLE@ without connections)
+Requires=@PREFIX@-@ROLE@.socket
+After=@PREFIX@-@ROLE@.socket
+# BindsTo: when the container stops or crashes, the proxy stops too; the socket stays and wakes both.
+BindsTo=@PREFIX@.service
+After=@PREFIX@.service
+
+[Service]
+ExecStart=@SOCKET_PROXYD@ --exit-idle-time=@IDLE@ 127.0.0.1:@BACKEND_PORT@
