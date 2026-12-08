@@ -1,6 +1,4 @@
-import OfflineDeltaBanner from '@/app/components/OfflineDeltaBanner';
-import OfflineReadyToast from '@/app/components/OfflineReadyToast';
-import ServiceWorkerRegistration from '@/app/components/ServiceWorkerRegistration';
+import AdminOfflineClient from '@/app/components/AdminOfflineClient';
 import { isAdminDomain } from '@/app/lib/server-domains';
 
 /**
@@ -13,11 +11,5 @@ export default async function AdminOfflineShell(): Promise<React.JSX.Element | n
     return null;
   }
 
-  return (
-    <>
-      <ServiceWorkerRegistration />
-      <OfflineDeltaBanner />
-      <OfflineReadyToast />
-    </>
-  );
+  return <AdminOfflineClient />;
 }

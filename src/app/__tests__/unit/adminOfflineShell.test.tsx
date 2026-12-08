@@ -1,13 +1,21 @@
-import React from 'react';
+import { render, screen } from '@testing-library/react';
 import AdminOfflineShell from '@/app/components/AdminOfflineShell';
-import OfflineDeltaBanner from '@/app/components/OfflineDeltaBanner';
-import OfflineReadyToast from '@/app/components/OfflineReadyToast';
-import ServiceWorkerRegistration from '@/app/components/ServiceWorkerRegistration';
+import AdminOfflineClient from '@/app/components/AdminOfflineClient';
 import { isAdminDomain } from '@/app/lib/server-domains';
 
 jest.mock('@/app/lib/server-domains', () => ({
   __esModule: true,
   isAdminDomain: jest.fn(),
+}));
+
+jest.mock('next/dynamic', () => ({
+  __esModule: true,
+  default: (loader: () => Promise<unknown>) => {
+    const source = loader.toString();
+    const name = /ServiceWorkerRegistration|OfflineDeltaBanner|OfflineReadyToast/.exec(source)?.[0] ?? 'Unknown';
+    const Stub = (): React.JSX.Element => <div data-testid={`dynamic-${name}`} />;
+    return Stub;
+  },
 }));
 
 const mockedIsAdminDomain = isAdminDomain as jest.MockedFunction<typeof isAdminDomain>;
@@ -18,15 +26,16 @@ describe('AdminOfflineShell', () => {
     await expect(AdminOfflineShell()).resolves.toBeNull();
   });
 
-  it('renders the service worker registration and offline UI on the admin host', async () => {
+  it('renders the offline client on the admin host', async () => {
     mockedIsAdminDomain.mockResolvedValue(true);
     const element = await AdminOfflineShell();
-    expect(element).not.toBeNull();
-    const children = React.Children.toArray((element as React.ReactElement<{ children: React.ReactNode }>).props.children);
-    expect(children.map((child) => (child as React.ReactElement).type)).toEqual([
-      ServiceWorkerRegistration,
-      OfflineDeltaBanner,
-      OfflineReadyToast,
-    ]);
+    expect(element?.type).toBe(AdminOfflineClient);
+  });
+
+  it('loads the service worker registration and offline UI on demand', () => {
+    render(<AdminOfflineClient />);
+    expect(screen.getByTestId('dynamic-ServiceWorkerRegistration')).toBeInTheDocument();
+    expect(screen.getByTestId('dynamic-OfflineDeltaBanner')).toBeInTheDocument();
+    expect(screen.getByTestId('dynamic-OfflineReadyToast')).toBeInTheDocument();
   });
 });
