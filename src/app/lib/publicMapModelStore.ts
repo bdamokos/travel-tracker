@@ -23,9 +23,8 @@ import {
  * It is written durably to a temporary directory and renamed into place. Nothing but the small page
  * JSON is read per request, and nothing is kept in process memory.
  *
- * Superseded keys are retired, not deleted: public pages are edge-cached (PUBLIC_PAGE_CACHE_CONTROL,
- * up to s-maxage plus stale-while-revalidate), and a cached page asks for the detail geometry of
- * the version it embeds. Retired geometry is served for RETIRED_GRACE_MS, then removed.
+ * Superseded keys are retired, not deleted: public pages are edge-cached (PUBLIC_PAGE_CACHE_CONTROL)
+ * and stay open in browsers, and such a page asks for the detail geometry of the version it embeds. Retired geometry is served for RETIRED_GRACE_MS, then removed.
  *
  * Geometry is stored uncompressed: Next 16 drops `Content-Encoding` from App Router route
  * handler responses (server/send-response.js FORBIDDEN_HEADERS) and compresses them itself, so
@@ -40,7 +39,11 @@ const VERSION_FILE = 'version';
 /** Written when a key is superseded; its mtime starts the grace period. */
 const RETIRED_MARKER = '.retired';
 const STALE_TEMP_MS = 10 * 60 * 1000;
-/** Public page s-maxage (10 min) plus stale-while-revalidate (24 h), plus a margin. */
+/**
+ * Far longer than an edge-cached page can live (PUBLIC_PAGE_CACHE_CONTROL: s-maxage plus
+ * stale-while-revalidate, 20 min), so pages left open in a browser for a day can still zoom in.
+ * Retired entries hold route geometry only (no names, notes or accommodation details).
+ */
 export const RETIRED_GRACE_MS = 25 * 60 * 60 * 1000;
 const MAX_RETIRED_ENTRIES = 4;
 const VERSION_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;

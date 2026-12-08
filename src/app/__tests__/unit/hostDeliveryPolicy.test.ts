@@ -48,6 +48,26 @@ describe('host delivery policy', () => {
     );
   });
 
+  it('keeps the shared-cache lifetime of public pages short, so privacy changes reach rarely visited pages', () => {
+    // Calendar HTML serialises accommodation details gated only by privacy flags; a day of
+    // stale-while-revalidate would let the edge keep serving something the owner made private.
+    const directives = Object.fromEntries(
+      PUBLIC_PAGE_CACHE_CONTROL.split(',').map((part) => {
+        const [name, value] = part.trim().split('=');
+        return [name, value === undefined ? true : Number(value)];
+      })
+    );
+    expect(directives.public).toBe(true);
+    expect(directives['max-age']).toBe(0);
+    expect(directives['s-maxage']).toBeLessThanOrEqual(600);
+    expect(directives['stale-while-revalidate']).toBeLessThanOrEqual(600);
+    for (const pathname of PUBLIC_PAGES) {
+      expect(getDeliveryDecision({ isAdmin: false, pathname, isRscRequest: false }).cacheControl).toBe(
+        PUBLIC_PAGE_CACHE_CONTROL
+      );
+    }
+  });
+
   it.each(['/map/trip-1', '/embed/trip-1', '/calendars/trip-1'])(
     'never lets admin-host %s become cacheable',
     (pathname) => {
