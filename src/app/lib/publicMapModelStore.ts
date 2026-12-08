@@ -175,7 +175,8 @@ async function writeArtifacts(
   }
 }
 
-type BuildResult = { dir: string; page: MapPageData } | null;
+/** `dir` is null only when the artifacts could not be written; `geometry` then serves this build. */
+type BuildResult = { dir: string | null; page: MapPageData; geometry?: Map<number, string> } | null;
 
 const inFlightBuilds = new Map<string, Promise<BuildResult>>();
 
@@ -188,8 +189,14 @@ async function buildAndStore(tripId: string, variant: MapViewVariant, expectedKe
   const { page, geometry } = buildMapArtifacts(travelData, variant);
 
   const variantDir = getVariantDir(tripId, variant);
-  await mkdir(variantDir, { recursive: true });
-  await writeArtifacts(variantDir, key, page, geometry);
+  try {
+    await mkdir(variantDir, { recursive: true });
+    await writeArtifacts(variantDir, key, page, geometry);
+  } catch (error) {
+    // A full or read-only disk must not take the map down; serve this build uncached.
+    console.error('Error writing map view model artifacts:', error);
+    return { dir: null, page, geometry };
+  }
   await removeOutdatedEntries(variantDir, key);
 
   return { dir: join(variantDir, key), page };
@@ -252,6 +259,11 @@ export async function readMapGeometry(
   for (let attempt = 0; ; attempt++) {
     const artifacts = await ensureArtifacts(tripId, variant);
     if (!artifacts) return null;
+    if (!artifacts.dir) {
+      const json = artifacts.geometry?.get(lod);
+      if (json === undefined) return null;
+      return { version: artifacts.page.map.version, body: Buffer.from(json, 'utf-8'), encoding: 'identity' };
+    }
     try {
       const body = await readFile(join(artifacts.dir, `${geometryFileName(lod)}${ENCODING_SUFFIX[encoding]}`));
       return { version: artifacts.page.map.version, body, encoding };

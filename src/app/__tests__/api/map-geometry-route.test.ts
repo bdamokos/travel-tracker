@@ -182,6 +182,21 @@ describe('GET /api/map/[tripId]/geometry', () => {
     expect(mockLoad).toHaveBeenCalledTimes(1);
   });
 
+  it('still serves the map when the artifacts cannot be written', async () => {
+    await writeFile(join(getDataDir(), '.derived'), 'not a directory');
+    try {
+      const page = await getMapPageData(TRIP_ID, 'public');
+      expect(page).not.toBeNull();
+      const response = await call(request(`?v=${page!.map.version}&lod=1`, { 'accept-encoding': 'br' }));
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-encoding')).toBeNull();
+      expect(response.headers.get('etag')).toMatch(/-1-identity"$/);
+      expect((await response.json()).v).toBe(page!.map.version);
+    } finally {
+      await rm(join(getDataDir(), '.derived'), { force: true });
+    }
+  });
+
   it('rejects bad input and unknown trips without building anything', async () => {
     expect((await call(request('?lod=1&v=x'), '../etc')).status).toBe(400);
     expect((await call(request('?lod=7&v=x'))).status).toBe(400);

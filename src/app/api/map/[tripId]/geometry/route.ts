@@ -97,12 +97,13 @@ export async function GET(
 
     const headers: Record<string, string> = {
       ...commonHeaders,
+      ETag: etagFor(version, lod, file.encoding),
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': String(file.body.length),
       'X-Content-Type-Options': 'nosniff',
     };
-    if (encoding !== 'identity') {
-      headers['Content-Encoding'] = encoding;
+    if (file.encoding !== 'identity') {
+      headers['Content-Encoding'] = file.encoding;
     }
 
     return new Response(new Uint8Array(file.body), { status: 200, headers });
