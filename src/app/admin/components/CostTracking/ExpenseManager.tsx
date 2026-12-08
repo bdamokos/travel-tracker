@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CostTrackingData, Expense } from '@/app/types';
 import { TravelLinkInfo, ExpenseTravelLookup } from '@/app/lib/expenseTravelLookup';
 import {
@@ -9,7 +9,6 @@ import {
   useMoveExpenseLink
 } from '@/app/hooks/useExpenseLinks';
 import {
-  getCashSourceDateEditConflict,
   getAllocationSegments,
   getAllocationsForSource,
   isCashAllocation,
@@ -18,11 +17,8 @@ import {
   restoreAllocationSegmentsOnSources
 } from '@/app/lib/cashTransactions';
 import ExpenseForm from '@/app/admin/components/ExpenseForm';
-import ExpenseDisplay from '@/app/admin/components/ExpenseDisplay';
-import ExpenseInlineEditor from '@/app/admin/components/ExpenseInlineEditor';
-import InPlaceEditor from '@/app/admin/components/InPlaceEditor';
 import TravelItemSelector from '@/app/admin/components/TravelItemSelector';
-import TravelLinkDisplay from '@/app/admin/components/TravelLinkDisplay';
+import ExpenseListRow from '@/app/admin/components/CostTracking/ExpenseListRow';
 import CashTransactionManager from '@/app/admin/components/CostTracking/CashTransactionManager';
 import { getLocalDateSortValue } from '@/app/lib/localDateUtils';
 
@@ -118,9 +114,12 @@ export default function ExpenseManager({
 
   const totalExpensesCount = costData.expenses.length;
 
+  const [travelLookupVersion, setTravelLookupVersion] = useState(0);
+
   useEffect(() => {
     if (travelLookup) {
       travelLookup.hydrateFromExpenses(costData.expenses);
+      queueMicrotask(() => setTravelLookupVersion(version => version + 1));
     }
   }, [costData.expenses, travelLookup]);
 
@@ -342,6 +341,31 @@ export default function ExpenseManager({
     setHasUnsavedChanges(true);
   };
 
+
+  // Stable row callbacks: the rows are memoised, so they must not change identity on every render.
+  const rowHandlersRef = useRef({ deleteExpense, convertPlannedToActual, handleExpenseSelection });
+  useEffect(() => {
+    rowHandlersRef.current = { deleteExpense, convertPlannedToActual, handleExpenseSelection };
+  });
+  const handleRowDelete = useCallback((expenseId: string) => rowHandlersRef.current.deleteExpense(expenseId), []);
+  const handleRowMarkActual = useCallback(
+    (expenseId: string) => rowHandlersRef.current.convertPlannedToActual(expenseId),
+    []
+  );
+  const handleRowToggleSelected = useCallback(
+    (expenseId: string) => rowHandlersRef.current.handleExpenseSelection(expenseId),
+    []
+  );
+  const handleRowUpdate = useCallback(
+    (expenseId: string, updatedExpense: Expense) => {
+      setCostData(prev => ({
+        ...prev,
+        expenses: prev.expenses.map(expense => (expense.id === expenseId ? updatedExpense : expense))
+      }));
+      setHasUnsavedChanges(true);
+    },
+    [setCostData, setHasUnsavedChanges]
+  );
   return (
     <div>
       <div className="flex justify-between items-center mb-4">
@@ -457,86 +481,23 @@ export default function ExpenseManager({
           </div>
           <div className="space-y-4 max-h-96 overflow-y-auto">
             {filteredExpenses.map((expense) => (
-              <div key={expense.id} className={isBulkLinkMode ? 'flex gap-3 items-start' : ''}>
-                {isBulkLinkMode && (
-                  <div className="pt-2">
-                    <input
-                      type="checkbox"
-                      checked={selectedExpenseIds.includes(expense.id)}
-                      onChange={() => handleExpenseSelection(expense.id)}
-                      className="h-4 w-4 text-blue-600 border-gray-300 rounded"
-                    />
-                  </div>
-                )}
-                <div className="flex-1">
-                  <InPlaceEditor<Expense>
-                    data={expense}
-                    onSave={async (updatedExpense) => {
-                      const updatedExpenses = [...costData.expenses];
-                      const expenseIndex = updatedExpenses.findIndex(e => e.id === expense.id);
-                      if (expenseIndex !== -1) {
-                        updatedExpenses[expenseIndex] = updatedExpense;
-                        setCostData(prev => ({ ...prev, expenses: updatedExpenses }));
-                        setHasUnsavedChanges(true);
-                      }
-                    }}
-                    editor={(expense, onSave, onCancel) => (
-                      <ExpenseInlineEditor
-                        expense={expense}
-                        onSave={updatedExpense => {
-                          const dateChanged = getLocalDateSortValue(updatedExpense.date) !== getLocalDateSortValue(expense.date);
-
-                          if (isCashSource(expense) && dateChanged) {
-                            const dateConflict = getCashSourceDateEditConflict(
-                              costData.expenses,
-                              expense,
-                              updatedExpense.date
-                            );
-
-                            if (dateConflict) {
-                              throw new Error(dateConflict.message);
-                            }
-                          }
-
-                          onSave(updatedExpense);
-                        }}
-                        onCancel={onCancel}
-                        currency={costData.currency}
-                        categories={getCategories()}
-                        countryOptions={getExistingCountries()}
-                        allExpenses={costData.expenses}
-                        travelLookup={travelLookup}
-                        tripId={tripId}
-                      />
-                    )}
-                  >
-                    {(expense, _isEditing, onEdit) => (
-                      <div>
-                        <ExpenseDisplay
-                          expense={expense}
-                          allExpenses={costData.expenses}
-                          onEdit={onEdit}
-                          onDelete={() => deleteExpense(expense.id)}
-                          onMarkActual={() => convertPlannedToActual(expense.id)}
-                          showMarkActual={expense.expenseType === 'planned'}
-                        />
-                        
-                        {travelLookup && (() => {
-                          const travelLink = travelLookup.getTravelLinkForExpense(expense.id);
-                          if (travelLink) {
-                            return (
-                              <div className="mt-2">
-                                <TravelLinkDisplay travelLinkInfo={travelLink} />
-                              </div>
-                            );
-                          }
-                          return null;
-                        })()}
-                      </div>
-                    )}
-                  </InPlaceEditor>
-                </div>
-              </div>
+              <ExpenseListRow
+                key={expense.id}
+                expense={expense}
+                allExpenses={costData.expenses}
+                currency={costData.currency}
+                categories={categories}
+                countryOptions={countryOptions}
+                travelLookup={travelLookup}
+                travelLookupVersion={travelLookupVersion}
+                tripId={tripId}
+                isBulkLinkMode={isBulkLinkMode}
+                isSelected={isBulkLinkMode && selectedExpenseIds.includes(expense.id)}
+                onToggleSelected={handleRowToggleSelected}
+                onUpdate={handleRowUpdate}
+                onDelete={handleRowDelete}
+                onMarkActual={handleRowMarkActual}
+              />
             ))}
             {filteredExpenses.length === 0 && (
               <p className="text-sm text-gray-600 dark:text-gray-400">
