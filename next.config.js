@@ -10,6 +10,11 @@ const nextConfig = {
   images: {
     unoptimized: true,
   },
+  // src/proxy.ts must see RSC requests (flight headers and the `_rsc` query) to keep them
+  // `private, no-store`: by default Next strips both before the proxy runs, so a request with an
+  // `RSC: 1` header got the public page's s-maxage on its redirect, which an edge cache keyed by
+  // URL would replay to plain page visitors.
+  skipProxyUrlNormalize: true,
   async headers() {
     // Map, embed, maps-list and calendar pages get host-aware Cache-Control from src/proxy.ts:
     // admin vs public is decided by the request Host at runtime, which build-time headers cannot do.

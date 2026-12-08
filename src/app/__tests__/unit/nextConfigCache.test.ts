@@ -12,4 +12,8 @@ describe('next cache headers', () => {
       expect(sources).not.toContain(source);
     }
   });
+
+  it('lets the proxy see RSC flight headers and the _rsc query so it can mark them no-store', () => {
+    expect(nextConfig.skipProxyUrlNormalize).toBe(true);
+  });
 });
