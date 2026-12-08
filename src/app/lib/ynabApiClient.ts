@@ -18,6 +18,8 @@ function getSubtransactionKey(sub: { id?: string; transaction_id?: string; amoun
   return sub.id || `${sub.transaction_id || 'unknown'}-${index}-${sub.amount ?? 'amount'}-${sub.category_id || 'category'}`;
 }
 
+// Category endpoints can return the same split parent more than once, each with only some of its
+// subtransactions; merge the arrays before flattening or split siblings get dropped as duplicates.
 function mergeDuplicateTransaction(existing: YnabApiTransaction, incoming: YnabApiTransaction): YnabApiTransaction {
   const existingSubtransactions = existing.subtransactions || [];
   const incomingSubtransactions = incoming.subtransactions || [];

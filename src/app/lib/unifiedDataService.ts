@@ -58,6 +58,9 @@ function getCorruptionCutoffPosition(rawContent: string, error: unknown): number
   return null;
 }
 
+// One-pass self-healing for malformed trip files: keep the valid JSON prefix (parser error
+// position or first NUL), back up the original bytes as corrupted-trip-*.json.corrupt, then
+// rewrite atomically. Returns null (no change) when the prefix is not a valid unified trip.
 async function recoverCorruptedUnifiedTripFile(
   tripId: string,
   filePath: string,
@@ -498,6 +501,8 @@ export async function saveUnifiedTripData(data: UnifiedTripData): Promise<void> 
   const filePath = getUnifiedTripFilePath(data.id);
   const content = JSON.stringify(data, null, 2);
 
+  // Serialize writes per file and commit via temp-file rename: overlapping in-place writes to the
+  // same trip-*.json can interleave and leave malformed JSON with NUL padding or stale tail bytes.
   const previousSave = saveQueues.get(filePath) ?? Promise.resolve();
   const queuedSave = previousSave
     .catch(() => undefined)

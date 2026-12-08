@@ -45,6 +45,8 @@ export async function extractYnabTsvFromZip(zipFile: File): Promise<string> {
     // rather than leaving a ZIP library's synchronous expansion running after rejection.
     const source = await zip.openReadStreamPromise(entry, { decodeFileData: false });
     const inflater = entry.compressionMethod === 8 ? createInflateRaw(INFLATE_OPTIONS) : undefined;
+    // Count actual inflated output before retaining a chunk or decoding UTF-8; the declared
+    // uncompressed size in the ZIP header is untrusted.
     const chunks: Buffer[] = [];
     let byteLength = 0;
     const collector = new Writable({

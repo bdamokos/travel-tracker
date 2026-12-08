@@ -78,6 +78,8 @@ export function sanitizeSpreadsheetCell(value: string): string {
   return value;
 }
 
+// Quote on bare CR as well as LF: CR-aware CSV readers otherwise split embedded payee/notes
+// text into new records. Sanitize formula prefixes first so the quoted value is the safe one.
 export function escapeCsvValue(value: string): string {
   const sanitizedValue = sanitizeSpreadsheetCell(value);
   if (sanitizedValue.includes('"') || sanitizedValue.includes(',') || sanitizedValue.includes('\n') || sanitizedValue.includes('\r')) {

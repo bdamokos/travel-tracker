@@ -26,6 +26,8 @@ const INSTAGRAM_RESERVED_PATH_SEGMENTS = new Set([
   'explore',
   'accounts',
 ]);
+// Exact hostname match only: substring checks like includes('instagram.com') accept lookalikes
+// such as evil-instagram.com.
 const INSTAGRAM_ALLOWED_HOSTNAMES = new Set([
   'instagram.com',
   'www.instagram.com',

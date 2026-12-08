@@ -70,6 +70,7 @@ export function filterTransportationForServer(
   delete publicTransportation.isReadOnly;
   delete publicTransportation.subRoutes;
 
+  // Privacy rules apply recursively: nested sub-routes carry the same private fields.
   const filteredSubRoutes = transportationWithPrivateFields.subRoutes?.map(subRoute =>
     filterTransportationForServer(subRoute, host)
   );
@@ -148,7 +149,8 @@ export function filterTravelDataForServer(travelData: TravelData, host: string |
     return travelData; // Admin sees everything
   }
 
-  // Mixed records can contain both journey days and legacy sibling collections.
+  // Mixed records can contain both journey days and legacy sibling collections. Sanitize every
+  // present collection independently (days may even be empty); never branch on one shape.
   const filteredData = { ...travelData, instagramUsername: undefined };
 
   if (travelData.days) {
