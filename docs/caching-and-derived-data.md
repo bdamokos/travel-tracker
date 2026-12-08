@@ -28,7 +28,7 @@ Common rules: build single-flight; write to a temp file/dir, fsync, then rename;
 
 ## ETags and request-scoped caches
 
-- `/api/travel-data` GET, the admin items endpoint and RSS answer `If-None-Match` (RSS also `If-Modified-Since`) with 304 from the trip file's stat before reading it. `buildTripEtag` salts with build identity, host mode and `TRAVEL_DATA_ETAG_VERSION`; bump format constants only for changes within one build. Admin responses stay `no-store`.
+- `/api/travel-data` GET, the admin items endpoint and RSS answer `If-None-Match` (RSS also `If-Modified-Since`) with 304 from the trip file's stat before reading it. `buildTripEtag` always salts with the build identity; each caller adds its own salts (`/api/travel-data`: `TRAVEL_DATA_ETAG_VERSION` and host mode; items: `TRAVEL_ITEMS_ETAG_VERSION`; RSS: `RSS_FORMAT_VERSION` and origin). A new caller whose body varies by host must pass the host mode itself. Bump format constants only for changes within one build. Admin responses stay `no-store`.
 - Server components share one trip parse per request via React `cache()` (`loadUnifiedTripDataForRender`, `loadMapPageData`). Never use these in route handlers (save-then-reload would see the cached copy) and never mutate their results.
 - Calendar pages get view models without route geometry (`buildPublicCalendarTrip`, `buildAdminCalendarTrip` in `calendarPrivacy.ts`); the admin one also omits cost data.
 - Admin travel-item pickers read `GET /api/travel-data/<id>/items` through `loadTravelItems` (`travelItemsCache.ts`, one shared request per trip, 30 s reuse, invalidated by `setCachedTravelData`).

@@ -25,7 +25,7 @@ Before finishing: build, lint, and the unit/integration/accessibility tests rele
 ## Data safety
 
 - `data/` (resolved via `getDataDir()` in `src/app/lib/dataDirectory.ts`) is real user data. Tests set `TEST_DATA_DIR`; never point a test at the real directory.
-- Trip saves are serialized per file and committed by temp-file rename; `loadUnifiedTripData` self-heals truncated/NUL-padded files after backing up the original. Keep both when touching `unifiedDataService.ts`.
+- Trip saves are serialized per file and committed by temp-file rename; `loadUnifiedTripData` recovers a file holding a complete trip followed by trailing garbage (NUL padding, stale tail bytes) after backing up the original; JSON cut off mid-trip is not recoverable. Keep both when touching `unifiedDataService.ts`.
 - Autosave PATCH deltas apply only explicit operations: omitted fields are never deletions, cleared optional fields travel as `null`. Details in `docs/service-worker-and-offline.md`.
 - Expense link removal requires an explicit user action (selector clear via `TravelItemSelector.onUserClear`, removing the last multi-route link, switching link mode). `TravelItemSelector` also emits `onReferenceChange(undefined)` on load failure, which must never delete saved links. An explicit removal sends `links: []` (only if the server had links and they have finished loading) and also clears the legacy `travelReference`, because the GET endpoint rebuilds links from it.
 - Cost-tracker state updates that can chain (cash refunds, fees, conversions) compose from `setCostData(prev => …)`, never the captured prop. Derived cash-conversion dates stay between the latest funding source and the first dependent event (`getCashSourceDateEditConflict` in `cashTransactions.ts`).
