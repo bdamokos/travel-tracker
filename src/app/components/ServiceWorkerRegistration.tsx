@@ -9,16 +9,17 @@ import {
   SERVICE_WORKER_UPDATE_AVAILABLE_EVENT,
   type ServiceWorkerOfflineReadyDetail
 } from '@/app/lib/serviceWorkerEvents';
+import { buildWarmupTargets } from '@/app/lib/serviceWorkerWarmup';
 
 const SERVICE_WORKER_PATH = '/sw.js';
-const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const MIN_UPDATE_CHECK_SPACING_MS = 15 * 60 * 1000;
+const REGISTRATION_IDLE_TIMEOUT_MS = 5000;
 const OFFLINE_CACHE_WARMUP_SESSION_KEY = 'travel-tracker-offline-cache-warmup-v1';
 const OFFLINE_CACHE_WARMUP_HEADER = 'x-travel-tracker-precache';
 const OFFLINE_CACHE_WARMUP_CONCURRENCY = 6;
 const OFFLINE_CACHE_WARMUP_MAX_TRIPS = 30;
 const OFFLINE_CACHE_WARMUP_MAX_COST_ENTRIES = 30;
-const OFFLINE_CACHE_WARMUP_MAX_ROUTE_URLS = 320;
-const OFFLINE_CACHE_WARMUP_MAX_DATA_URLS = 320;
 const SERVICE_WORKER_CACHE_PREFIXES = ['app-shell-', 'static-', 'data-', 'tiles-'] as const;
 const SERVICE_WORKER_CACHE_VERSION_PATTERN = /const\s+CACHE_VERSION\s*=\s*['"]([^'"]+)['"]/;
 
@@ -49,16 +50,6 @@ const getNonEmptyString = (value: unknown): string | null => {
 
 const normalizeCostEntryId = (id: string): string => {
   return id.replace(/^(cost-)+/, '');
-};
-
-const buildEditorSectionUrls = (basePath: string): string[] => {
-  return [
-    `${basePath}?section=trip`,
-    `${basePath}?section=locations`,
-    `${basePath}?section=routes`,
-    `${basePath}?section=accommodations`,
-    `${basePath}?section=updates`,
-  ];
 };
 
 const parseTripIdsFromList = (entries: unknown[]): string[] => {
@@ -108,51 +99,6 @@ const parseCostIdsFromList = (entries: unknown[]): { tripIds: string[]; costEntr
   return {
     tripIds: Array.from(tripIds).slice(0, OFFLINE_CACHE_WARMUP_MAX_COST_ENTRIES),
     costEntryIds: Array.from(costEntryIds).slice(0, OFFLINE_CACHE_WARMUP_MAX_COST_ENTRIES * 2),
-  };
-};
-
-const buildWarmupTargets = (tripIds: string[], costEntryIds: string[]): { routeUrls: string[]; dataUrls: string[] } => {
-  const routeUrls = new Set<string>([
-    '/maps',
-    '/admin',
-    '/admin?tab=travel',
-    '/admin?tab=cost',
-    '/admin/edit/new',
-    '/admin/cost-tracking/new',
-  ]);
-  const dataUrls = new Set<string>([
-    '/api/travel-data/list',
-    '/api/cost-tracking/list',
-  ]);
-
-  tripIds.forEach((tripId) => {
-    const encodedTripId = encodeURIComponent(tripId);
-    const mapPath = `/map/${encodedTripId}`;
-    const embedPath = `/embed/${encodedTripId}`;
-    const calendarPath = `/calendars/${encodedTripId}`;
-    const editorBasePath = `/admin/edit/${encodedTripId}`;
-
-    routeUrls.add(mapPath);
-    routeUrls.add(embedPath);
-    routeUrls.add(calendarPath);
-    routeUrls.add(editorBasePath);
-    buildEditorSectionUrls(editorBasePath).forEach((sectionUrl) => routeUrls.add(sectionUrl));
-
-    dataUrls.add(`/api/travel-data?id=${encodedTripId}`);
-    dataUrls.add(`/api/travel-data/${encodedTripId}/expense-links`);
-    dataUrls.add(`/admin/api/accommodations?tripId=${encodedTripId}`);
-    dataUrls.add(`/api/cost-tracking?id=${encodedTripId}`);
-  });
-
-  costEntryIds.forEach((costEntryId) => {
-    const encodedCostEntryId = encodeURIComponent(costEntryId);
-    routeUrls.add(`/admin/cost-tracking/${encodedCostEntryId}`);
-    dataUrls.add(`/api/cost-tracking?id=${encodedCostEntryId}`);
-  });
-
-  return {
-    routeUrls: Array.from(routeUrls).slice(0, OFFLINE_CACHE_WARMUP_MAX_ROUTE_URLS),
-    dataUrls: Array.from(dataUrls).slice(0, OFFLINE_CACHE_WARMUP_MAX_DATA_URLS),
   };
 };
 
@@ -247,8 +193,9 @@ const warmUrlsWithConcurrency = async (urls: string[]): Promise<{ warmed: number
 
 const getServiceWorkerCacheVersion = async (): Promise<string | null> => {
   try {
-    const response = await fetch(`${SERVICE_WORKER_PATH}?version-check=${Date.now()}`, {
-      cache: 'no-store',
+    // `no-cache` revalidates with the origin (usually a 304) instead of downloading the worker again.
+    const response = await fetch(SERVICE_WORKER_PATH, {
+      cache: 'no-cache',
     });
 
     if (!response.ok) {
@@ -363,6 +310,57 @@ const notifyOfflineReady = (detail: ServiceWorkerOfflineReadyDetail): void => {
   );
 };
 
+const isDocumentHidden = (): boolean => {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+};
+
+/** Runs `callback` once the page has loaded and the main thread is idle, so registration never competes with first render. */
+const runAfterLoadAndIdle = (callback: () => void): (() => void) => {
+  let idleHandle: number | null = null;
+  let timeoutHandle: number | null = null;
+  let cancelled = false;
+
+  const scheduleIdle = (): void => {
+    if (cancelled) {
+      return;
+    }
+
+    if (typeof window.requestIdleCallback === 'function') {
+      idleHandle = window.requestIdleCallback(() => {
+        idleHandle = null;
+        if (!cancelled) {
+          callback();
+        }
+      }, { timeout: REGISTRATION_IDLE_TIMEOUT_MS });
+      return;
+    }
+
+    timeoutHandle = window.setTimeout(() => {
+      timeoutHandle = null;
+      if (!cancelled) {
+        callback();
+      }
+    }, 1);
+  };
+
+  if (document.readyState === 'complete') {
+    scheduleIdle();
+  } else {
+    window.addEventListener('load', scheduleIdle, { once: true });
+  }
+
+  return () => {
+    cancelled = true;
+    window.removeEventListener('load', scheduleIdle);
+    if (idleHandle !== null && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(idleHandle);
+    }
+    if (timeoutHandle !== null) {
+      window.clearTimeout(timeoutHandle);
+    }
+  };
+};
+
 const isIgnorableServiceWorkerUpdateError = (error: unknown): boolean => {
   if (!(error instanceof Error)) {
     return false;
@@ -386,11 +384,20 @@ export default function ServiceWorkerRegistration(): null {
     let offlineWarmupInFlight: Promise<void> | null = null;
     let shouldReloadForControllerChange = false;
     let isUnmounted = false;
+    let lastUpdateCheckAt = 0;
 
+    // Update checks and warmup pause while the tab is hidden, so an open admin tab does not keep
+    // waking the server; they resume when the tab becomes visible again.
     const triggerRegistrationUpdate = (reason: string): void => {
-      if (!registration || !navigator.onLine) {
+      if (!registration || !navigator.onLine || isDocumentHidden()) {
         return;
       }
+
+      const now = Date.now();
+      if (now - lastUpdateCheckAt < MIN_UPDATE_CHECK_SPACING_MS) {
+        return;
+      }
+      lastUpdateCheckAt = now;
 
       void registration.update().catch((error: unknown) => {
         if (isIgnorableServiceWorkerUpdateError(error)) {
@@ -429,7 +436,7 @@ export default function ServiceWorkerRegistration(): null {
         return;
       }
 
-      if (!navigator.onLine) {
+      if (!navigator.onLine || isDocumentHidden()) {
         return;
       }
 
@@ -454,11 +461,10 @@ export default function ServiceWorkerRegistration(): null {
         const costListParsed = parseCostIdsFromList(costListEntries);
         costListParsed.tripIds.forEach((tripId) => tripIds.add(tripId));
 
-        const warmupTargets = buildWarmupTargets(Array.from(tripIds), costListParsed.costEntryIds);
-        const routeWarmupResult = await warmUrlsWithConcurrency(warmupTargets.routeUrls);
-        const dataWarmupResult = await warmUrlsWithConcurrency(warmupTargets.dataUrls);
-        const totalWarmedCount = routeWarmupResult.warmed + dataWarmupResult.warmed;
-        const totalFailedCount = routeWarmupResult.failed + dataWarmupResult.failed;
+        const routeUrls = buildWarmupTargets(Array.from(tripIds), costListParsed.costEntryIds);
+        const routeWarmupResult = await warmUrlsWithConcurrency(routeUrls);
+        const totalWarmedCount = routeWarmupResult.warmed;
+        const totalFailedCount = routeWarmupResult.failed;
 
         if (totalWarmedCount === 0) {
           return;
@@ -466,9 +472,9 @@ export default function ServiceWorkerRegistration(): null {
 
         const warmupDetail: ServiceWorkerOfflineReadyDetail = {
           warmedRouteCount: routeWarmupResult.warmed,
-          warmedDataCount: dataWarmupResult.warmed,
+          warmedDataCount: 0,
           failedRouteCount: routeWarmupResult.failed,
-          failedDataCount: dataWarmupResult.failed,
+          failedDataCount: 0,
           tripCount: tripIds.size,
           costEntryCount: costListParsed.costEntryIds.length,
           timestamp: new Date().toISOString(),
@@ -518,6 +524,15 @@ export default function ServiceWorkerRegistration(): null {
     const onFocus = (): void => {
       triggerRegistrationUpdate('focus');
 
+      void runOfflineCacheWarmup();
+    };
+
+    const onVisibilityChange = (): void => {
+      if (isDocumentHidden() || !registration) {
+        return;
+      }
+
+      triggerRegistrationUpdate('visible');
       void runOfflineCacheWarmup();
     };
 
@@ -573,10 +588,14 @@ export default function ServiceWorkerRegistration(): null {
         return;
       }
 
+      // Registering fetched the worker script; count it as the latest update check.
+      lastUpdateCheckAt = Date.now();
+
       registration.addEventListener('updatefound', onUpdateFound);
       navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
       window.addEventListener('online', onOnline);
       window.addEventListener('focus', onFocus);
+      document.addEventListener('visibilitychange', onVisibilityChange);
       window.addEventListener(SERVICE_WORKER_APPLY_UPDATE_EVENT, onApplyUpdate);
 
       if (registration.waiting) {
@@ -633,13 +652,11 @@ export default function ServiceWorkerRegistration(): null {
       }
     };
 
-    void initializeServiceWorker();
+    const cancelScheduledInitialization = runAfterLoadAndIdle(() => {
+      void initializeServiceWorker();
+    });
 
     const updateInterval = window.setInterval(() => {
-      if (!registration || !navigator.onLine) {
-        return;
-      }
-
       triggerRegistrationUpdate('interval');
     }, UPDATE_CHECK_INTERVAL_MS);
 
@@ -655,8 +672,10 @@ export default function ServiceWorkerRegistration(): null {
       navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener(SERVICE_WORKER_APPLY_UPDATE_EVENT, onApplyUpdate);
       window.clearInterval(updateInterval);
+      cancelScheduledInitialization();
       isUnmounted = true;
     };
   }, []);

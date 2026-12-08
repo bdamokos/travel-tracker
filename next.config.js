@@ -11,47 +11,9 @@ const nextConfig = {
     unoptimized: true,
   },
   async headers() {
+    // Map, embed, maps-list and calendar pages get host-aware Cache-Control from src/proxy.ts:
+    // admin vs public is decided by the request Host at runtime, which build-time headers cannot do.
     return [
-      // Map pages are host-sensitive: admin hosts include planning/shadow data.
-      {
-        source: '/map/:id*',
-        headers: [
-          {
-            key: 'Cache-Control',
-            value: 'no-store'
-          }
-        ],
-      },
-      // Embeddable maps
-      {
-        source: '/embed/:id*',
-        headers: [
-          {
-            key: 'Cache-Control',
-            value: 'public, max-age=0, s-maxage=86400, stale-while-revalidate=604800'
-          }
-        ],
-      },
-      // Maps list
-      {
-        source: '/maps',
-        headers: [
-          {
-            key: 'Cache-Control',
-            value: 'public, max-age=0, s-maxage=3600, stale-while-revalidate=86400'
-          }
-        ],
-      },
-      // Calendar pages are host-sensitive: admin hosts include planning/shadow data.
-      {
-        source: '/calendars/:tripId*',
-        headers: [
-          {
-            key: 'Cache-Control',
-            value: 'no-store'
-          }
-        ],
-      },
       {
         source: '/calendars',
         headers: [
