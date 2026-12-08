@@ -1,7 +1,5 @@
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'fs/promises';
 import { join } from 'path';
-import { promisify } from 'util';
-import { brotliCompress, constants as zlibConstants, gzip } from 'zlib';
 import { getDataDir } from '@/app/lib/dataDirectory';
 import { getUnifiedTripFilePath } from '@/app/lib/dataFilePaths';
 import { loadMapTravelDataForServer } from '@/app/lib/mapShadowData';
@@ -21,47 +19,16 @@ import {
  * single-flight per key, written to a temporary directory and renamed into place, and older keys
  * are removed afterwards. Nothing but the small page JSON is read per request, and nothing is
  * kept in process memory.
+ *
+ * Geometry is stored uncompressed: Next 16 drops `Content-Encoding` from App Router route
+ * handler responses (server/send-response.js FORBIDDEN_HEADERS) and compresses them itself, so
+ * precompressed bodies cannot be served from a route handler.
  */
 
 const FORMAT_VERSION = 1;
 const SHADOW_DATA_FILENAME = 'shadowTravelData.json';
 const PAGE_FILE = 'page.json';
 const STALE_TEMP_MS = 10 * 60 * 1000;
-
-export type GeometryEncoding = 'br' | 'gzip' | 'identity';
-
-const ENCODING_SUFFIX: Record<GeometryEncoding, string> = {
-  br: '.br',
-  gzip: '.gz',
-  identity: '',
-};
-
-export const GEOMETRY_ENCODINGS: GeometryEncoding[] = ['br', 'gzip', 'identity'];
-
-/** Picks br, then gzip, then identity from Accept-Encoding (q=0 excludes a coding). */
-export function negotiateEncoding(acceptEncoding: string | null): GeometryEncoding {
-  if (!acceptEncoding) return 'identity';
-  const qualities = new Map<string, number>();
-  acceptEncoding.split(',').forEach(part => {
-    const [rawName, ...params] = part.trim().toLowerCase().split(';');
-    const name = rawName.trim();
-    if (!name) return;
-    const qParam = params.map(param => param.trim()).find(param => param.startsWith('q='));
-    const quality = qParam ? Number.parseFloat(qParam.slice(2)) : 1;
-    qualities.set(name === 'x-gzip' ? 'gzip' : name, Number.isFinite(quality) ? quality : 0);
-  });
-  const wildcard = qualities.get('*');
-  const accepts = (name: string): boolean => {
-    const quality = qualities.get(name) ?? wildcard;
-    return quality !== undefined && quality > 0;
-  };
-  if (accepts('br')) return 'br';
-  if (accepts('gzip')) return 'gzip';
-  return 'identity';
-}
-
-const brotli = promisify(brotliCompress);
-const gzipAsync = promisify(gzip);
 
 const geometryFileName = (lod: number): string => `geometry-${lod}.json`;
 
@@ -147,20 +114,7 @@ async function writeArtifacts(
   try {
     await writeFile(join(tempDir, PAGE_FILE), JSON.stringify(page));
     for (const [lod, json] of geometry) {
-      const raw = Buffer.from(json, 'utf-8');
-      const [br, gz] = await Promise.all([
-        brotli(raw, {
-          params: {
-            [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
-            [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.length,
-          },
-        }),
-        gzipAsync(raw, { level: 9 }),
-      ]);
-      const base = join(tempDir, geometryFileName(lod));
-      await writeFile(base, raw);
-      await writeFile(`${base}${ENCODING_SUFFIX.br}`, br);
-      await writeFile(`${base}${ENCODING_SUFFIX.gzip}`, gz);
+      await writeFile(join(tempDir, geometryFileName(lod)), json);
     }
 
     try {
@@ -235,7 +189,6 @@ export async function getMapPageData(tripId: string, variant: MapViewVariant): P
 export type MapGeometryFile = {
   version: string;
   body: Buffer;
-  encoding: GeometryEncoding;
 };
 
 export const isKnownGeometryLod = (lod: number): boolean =>
@@ -246,12 +199,11 @@ export async function getMapVersion(tripId: string, variant: MapViewVariant): Pr
   return (await ensureArtifacts(tripId, variant))?.page.map.version ?? null;
 }
 
-/** Reads one precompressed geometry level for the trip's current version. */
+/** Reads one geometry level (JSON of MapGeometryPayload) for the trip's current version. */
 export async function readMapGeometry(
   tripId: string,
   variant: MapViewVariant,
-  lod: number,
-  encoding: GeometryEncoding
+  lod: number
 ): Promise<MapGeometryFile | null> {
   if (!isKnownGeometryLod(lod)) return null;
 
@@ -262,11 +214,11 @@ export async function readMapGeometry(
     if (!artifacts.dir) {
       const json = artifacts.geometry?.get(lod);
       if (json === undefined) return null;
-      return { version: artifacts.page.map.version, body: Buffer.from(json, 'utf-8'), encoding: 'identity' };
+      return { version: artifacts.page.map.version, body: Buffer.from(json, 'utf-8') };
     }
     try {
-      const body = await readFile(join(artifacts.dir, `${geometryFileName(lod)}${ENCODING_SUFFIX[encoding]}`));
-      return { version: artifacts.page.map.version, body, encoding };
+      const body = await readFile(join(artifacts.dir, geometryFileName(lod)));
+      return { version: artifacts.page.map.version, body };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || attempt >= 1) throw error;
     }

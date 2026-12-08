@@ -1,14 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { isAdminHost } from '@/app/lib/server-domains';
 import { getMapGeometryUrl, type MapViewVariant } from '@/app/lib/publicMapModel';
-import {
-  getMapVersion,
-  GEOMETRY_ENCODINGS,
-  isKnownGeometryLod,
-  negotiateEncoding,
-  readMapGeometry,
-  type GeometryEncoding,
-} from '@/app/lib/publicMapModelStore';
+import { getMapVersion, isKnownGeometryLod, readMapGeometry } from '@/app/lib/publicMapModelStore';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,24 +10,32 @@ const PUBLIC_IMMUTABLE = 'public, max-age=31536000, immutable';
 const PUBLIC_REDIRECT = 'public, max-age=60';
 const PRIVATE_NO_STORE = 'private, no-store';
 
-const etagFor = (version: string, lod: number, encoding: GeometryEncoding): string =>
-  `"${version}-${lod}-${encoding}"`;
+const etagFor = (version: string, lod: number): string => `"${version}-${lod}"`;
 
-const matchesIfNoneMatch = (header: string | null, version: string, lod: number): boolean => {
+const matchesIfNoneMatch = (header: string | null, etag: string): boolean => {
   if (!header) return false;
   if (header.trim() === '*') return true;
-  const candidates = new Set(GEOMETRY_ENCODINGS.map(encoding => etagFor(version, lod, encoding)));
-  return header.split(',').some(token => candidates.has(token.trim().replace(/^W\//, '')));
+  // Compression layers may weaken the validator (W/"..."); the content is the same.
+  return header.split(',').some(token => token.trim().replace(/^W\//, '') === etag);
 };
 
 const errorResponse = (error: string, status: number): NextResponse =>
   NextResponse.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 
+const redirectToVersion = (tripId: string, version: string, lod: number, variant: MapViewVariant): Response =>
+  new Response(null, {
+    status: 307,
+    headers: {
+      Location: getMapGeometryUrl(tripId, version, lod),
+      'Cache-Control': variant === 'admin' ? PRIVATE_NO_STORE : PUBLIC_REDIRECT,
+    },
+  });
+
 /**
- * Detail geometry for the map pages: one level of encoded polylines per request, served from
- * precompressed files built once per trip version. Host-aware like the pages: the admin host gets
- * the admin model (planning data, never cached), every other host the public model, immutable
- * under its content-hash URL.
+ * Detail geometry for the map pages: one level of encoded polylines per request, read from the
+ * derived files built once per trip version (Next compresses the response). Host-aware like the
+ * pages: the admin host gets the admin model (planning data, never cached), every other host the
+ * public model, immutable under its content-hash URL.
  */
 export async function GET(
   request: NextRequest,
@@ -60,53 +61,36 @@ export async function GET(
     }
 
     if (request.nextUrl.searchParams.get('v') !== version) {
-      return new Response(null, {
-        status: 307,
-        headers: {
-          Location: getMapGeometryUrl(tripId, version, lod),
-          'Cache-Control': variant === 'admin' ? PRIVATE_NO_STORE : PUBLIC_REDIRECT,
-        },
-      });
+      return redirectToVersion(tripId, version, lod, variant);
     }
 
-    const encoding = negotiateEncoding(request.headers.get('accept-encoding'));
-    const commonHeaders: Record<string, string> = {
+    const etag = etagFor(version, lod);
+    const validatorHeaders: Record<string, string> = {
       'Cache-Control': cacheControl,
-      ETag: etagFor(version, lod, encoding),
-      Vary: 'Accept-Encoding',
+      ETag: etag,
     };
 
-    if (matchesIfNoneMatch(request.headers.get('if-none-match'), version, lod)) {
-      return new Response(null, { status: 304, headers: commonHeaders });
+    if (matchesIfNoneMatch(request.headers.get('if-none-match'), etag)) {
+      return new Response(null, { status: 304, headers: validatorHeaders });
     }
 
-    const file = await readMapGeometry(tripId, variant, lod, encoding);
+    const file = await readMapGeometry(tripId, variant, lod);
     if (!file) {
       return errorResponse('Trip not found', 404);
     }
     if (file.version !== version) {
       // The trip changed while this request ran; let the client follow the new version.
-      return new Response(null, {
-        status: 307,
-        headers: {
-          Location: getMapGeometryUrl(tripId, file.version, lod),
-          'Cache-Control': variant === 'admin' ? PRIVATE_NO_STORE : PUBLIC_REDIRECT,
-        },
-      });
+      return redirectToVersion(tripId, file.version, lod, variant);
     }
 
-    const headers: Record<string, string> = {
-      ...commonHeaders,
-      ETag: etagFor(version, lod, file.encoding),
-      'Content-Type': 'application/json; charset=utf-8',
-      'Content-Length': String(file.body.length),
-      'X-Content-Type-Options': 'nosniff',
-    };
-    if (file.encoding !== 'identity') {
-      headers['Content-Encoding'] = file.encoding;
-    }
-
-    return new Response(new Uint8Array(file.body), { status: 200, headers });
+    return new Response(new Uint8Array(file.body), {
+      status: 200,
+      headers: {
+        ...validatorHeaders,
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
   } catch (error) {
     console.error('Error serving map geometry:', error);
     return errorResponse('Failed to load map geometry', 500);

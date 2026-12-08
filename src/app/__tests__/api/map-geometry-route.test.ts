@@ -5,7 +5,6 @@
 import { existsSync, readdirSync } from 'fs';
 import { rm, writeFile } from 'fs/promises';
 import { join } from 'path';
-import { brotliDecompressSync, gunzipSync } from 'zlib';
 import { NextRequest } from 'next/server';
 
 import { GET } from '@/app/api/map/[tripId]/geometry/route';
@@ -101,36 +100,25 @@ describe('GET /api/map/[tripId]/geometry', () => {
     expect(redirect.headers.get('location')).toBe(`/api/map/${TRIP_ID}/geometry?v=${version}&lod=1`);
     expect(redirect.headers.get('cache-control')).toBe('public, max-age=60');
 
-    const br = await call(request(`?v=${version}&lod=1`, { 'accept-encoding': 'gzip, deflate, br' }));
-    expect(br.status).toBe(200);
-    expect(br.headers.get('content-encoding')).toBe('br');
-    expect(br.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
-    expect(br.headers.get('vary')).toBe('Accept-Encoding');
-    expect(br.headers.get('content-type')).toContain('application/json');
-    const etag = br.headers.get('etag');
-    expect(etag).toMatch(/^"[0-9a-f]+-1-br"$/);
-    const brBody = Buffer.from(await br.arrayBuffer());
-    expect(Number(br.headers.get('content-length'))).toBe(brBody.length);
-    const payload = JSON.parse(brotliDecompressSync(brBody).toString('utf-8')) as MapGeometryPayload;
+    const ok = await call(request(`?v=${version}&lod=1`, { 'accept-encoding': 'gzip, deflate, br' }));
+    expect(ok.status).toBe(200);
+    // Next compresses route handler responses itself and strips Content-Encoding set here.
+    expect(ok.headers.get('content-encoding')).toBeNull();
+    expect(ok.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    expect(ok.headers.get('content-type')).toContain('application/json');
+    const etag = ok.headers.get('etag');
+    expect(etag).toBe(`"${version}-1"`);
+    const payload = (await ok.json()) as MapGeometryPayload;
     expect(payload).toMatchObject({ v: version, lod: 1 });
     expect(payload.lines).toHaveLength(page!.map.segments.length);
 
-    const gz = await call(request(`?v=${version}&lod=1`, { 'accept-encoding': 'gzip' }));
-    expect(gz.headers.get('content-encoding')).toBe('gzip');
-    const gzPayload = JSON.parse(gunzipSync(Buffer.from(await gz.arrayBuffer())).toString('utf-8'));
-    expect(gzPayload).toEqual(payload);
-
-    const identity = await call(request(`?v=${version}&lod=1`, { 'accept-encoding': 'br;q=0, gzip;q=0' }));
-    expect(identity.headers.get('content-encoding')).toBeNull();
-    expect(await identity.json()).toEqual(payload);
-
-    const notModified = await call(request(`?v=${version}&lod=1`, {
-      'accept-encoding': 'br',
-      'if-none-match': etag as string,
-    }));
-    expect(notModified.status).toBe(304);
-    expect(notModified.headers.get('etag')).toBe(etag);
-    expect(notModified.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    for (const ifNoneMatch of [etag as string, `W/${etag}`, `"other", ${etag}`]) {
+      const notModified = await call(request(`?v=${version}&lod=1`, { 'if-none-match': ifNoneMatch }));
+      expect(notModified.status).toBe(304);
+      expect(notModified.headers.get('etag')).toBe(etag);
+      expect(notModified.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    }
+    expect((await call(request(`?v=${version}&lod=1`, { 'if-none-match': '"other"' }))).status).toBe(200);
 
     // The trip is parsed once per version, however many requests arrive.
     expect(mockLoad).toHaveBeenCalledTimes(1);
@@ -146,10 +134,10 @@ describe('GET /api/map/[tripId]/geometry', () => {
 
     const adminResponse = await call(request(`?v=${adminPage!.map.version}&lod=2`, {
       host: 'admin.example.test',
-      'accept-encoding': 'br',
     }));
     expect(adminResponse.status).toBe(200);
     expect(adminResponse.headers.get('cache-control')).toBe('private, no-store');
+    expect((await adminResponse.json()).v).toBe(adminPage!.map.version);
 
     // The admin version is unknown on the public host: it redirects to the public version.
     const publicResponse = await call(request(`?v=${adminPage!.map.version}&lod=2`));
@@ -187,10 +175,8 @@ describe('GET /api/map/[tripId]/geometry', () => {
     try {
       const page = await getMapPageData(TRIP_ID, 'public');
       expect(page).not.toBeNull();
-      const response = await call(request(`?v=${page!.map.version}&lod=1`, { 'accept-encoding': 'br' }));
+      const response = await call(request(`?v=${page!.map.version}&lod=1`));
       expect(response.status).toBe(200);
-      expect(response.headers.get('content-encoding')).toBeNull();
-      expect(response.headers.get('etag')).toMatch(/-1-identity"$/);
       expect((await response.json()).v).toBe(page!.map.version);
     } finally {
       await rm(join(getDataDir(), '.derived'), { force: true });
