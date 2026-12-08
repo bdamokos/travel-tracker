@@ -387,6 +387,8 @@ export default function CostTrackerEditor({
     let updatedCostData: CostTrackingData | null = null;
     let applyErrorMessage: string | null = null;
 
+    // Compose from the latest state, not the captured costData: one flow can add several cash
+    // updates in a row (refund-to-base, then an exchange-loss fee) and must not overwrite deductions.
     setCostData(prevCostData => {
       try {
         updatedCostData = applyExpenseToCostData({
