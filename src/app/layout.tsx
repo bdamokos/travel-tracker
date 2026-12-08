@@ -3,15 +3,13 @@ import { Inter } from 'next/font/google';
 import './globals.css';
 import ErrorBoundary from './components/ErrorBoundary';
 import IframeAccessibilityFixer from './components/IframeAccessibilityFixer';
-import OfflineDeltaBanner from './components/OfflineDeltaBanner';
-import OfflineReadyToast from './components/OfflineReadyToast';
-import ServiceWorkerRegistration from './components/ServiceWorkerRegistration';
+import AdminOfflineShell from './components/AdminOfflineShell';
 
 const inter = Inter({ subsets: ['latin'] });
 
 export const metadata: Metadata = {
   title: 'Travel Tracker - Map your journey',
-      description: 'A tool to visualize and track your travel journeys with interactive maps and timelines.',
+  description: 'A tool to visualize and track your travel journeys with interactive maps and timelines.',
   manifest: '/manifest.json',
 };
 
@@ -31,9 +29,7 @@ export default function RootLayout({
       </head>
       <body className={inter.className}>
         <IframeAccessibilityFixer />
-        <ServiceWorkerRegistration />
-        <OfflineDeltaBanner />
-        <OfflineReadyToast />
+        <AdminOfflineShell />
         <main>
           <ErrorBoundary>
             {children}
@@ -42,4 +38,4 @@ export default function RootLayout({
       </body>
     </html>
   );
-} 
+}
