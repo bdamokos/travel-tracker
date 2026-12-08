@@ -3,7 +3,6 @@ import { Inter } from 'next/font/google';
 import './globals.css';
 import ErrorBoundary from './components/ErrorBoundary';
 import IframeAccessibilityFixer from './components/IframeAccessibilityFixer';
-import AdminOfflineShell from './components/AdminOfflineShell';
 
 const inter = Inter({ subsets: ['latin'] });
 
@@ -29,7 +28,6 @@ export default function RootLayout({
       </head>
       <body className={inter.className}>
         <IframeAccessibilityFixer />
-        <AdminOfflineShell />
         <main>
           <ErrorBoundary>
             {children}
