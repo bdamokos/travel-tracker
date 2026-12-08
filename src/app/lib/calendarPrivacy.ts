@@ -44,6 +44,8 @@ export function sanitizeCalendarLocationForPublic(location: Location): Location 
   return publicLocation;
 }
 
+// Calendar routes never carry geometry: TripCalendar and TripUpdates read only names, dates and ids,
+// and routePoints made up almost all of the calendar page payload.
 export function sanitizeCalendarRouteForPublic(route: Transportation): Transportation {
   const publicRoute: Transportation = {
     id: route.id,
@@ -55,8 +57,6 @@ export function sanitizeCalendarRouteForPublic(route: Transportation): Transport
   if (route.distance !== undefined) publicRoute.distance = route.distance;
   if (route.fromCoordinates !== undefined) publicRoute.fromCoordinates = route.fromCoordinates;
   if (route.toCoordinates !== undefined) publicRoute.toCoordinates = route.toCoordinates;
-  if (route.routePoints !== undefined) publicRoute.routePoints = route.routePoints;
-  if (route.useManualRoutePoints !== undefined) publicRoute.useManualRoutePoints = route.useManualRoutePoints;
   if (route.isReturn !== undefined) publicRoute.isReturn = route.isReturn;
   if (route.subRoutes !== undefined) {
     publicRoute.subRoutes = route.subRoutes
@@ -72,10 +72,6 @@ export function sanitizeCalendarRouteForPublic(route: Transportation): Transport
         if (subRoute.distance !== undefined) publicSubRoute.distance = subRoute.distance;
         if (subRoute.fromCoordinates !== undefined) publicSubRoute.fromCoordinates = subRoute.fromCoordinates;
         if (subRoute.toCoordinates !== undefined) publicSubRoute.toCoordinates = subRoute.toCoordinates;
-        if (subRoute.routePoints !== undefined) publicSubRoute.routePoints = subRoute.routePoints;
-        if (subRoute.useManualRoutePoints !== undefined) {
-          publicSubRoute.useManualRoutePoints = subRoute.useManualRoutePoints;
-        }
         if (subRoute.isReturn !== undefined) publicSubRoute.isReturn = subRoute.isReturn;
 
         return publicSubRoute;
@@ -109,5 +105,41 @@ export function buildPublicCalendarTrip(trip: Trip): Trip {
         createdAt: accommodation.createdAt,
         updatedAt: accommodation.updatedAt,
       })),
+  };
+}
+
+/** A route for calendar views: every field except geometry (and its flags) and cost links. */
+export function toCalendarRoute(route: Transportation): Transportation {
+  const calendarRoute: Transportation = { ...route };
+  delete calendarRoute.routePoints;
+  delete calendarRoute.useManualRoutePoints;
+  delete calendarRoute.costTrackingLinks;
+  if (route.subRoutes !== undefined) {
+    calendarRoute.subRoutes = route.subRoutes.map(subRoute => {
+      const segment: TransportationSegment = { ...subRoute };
+      delete segment.routePoints;
+      delete segment.useManualRoutePoints;
+      delete segment.costTrackingLinks;
+      return segment;
+    });
+  }
+  return calendarRoute;
+}
+
+/**
+ * The planning-mode (admin host) calendar view model: trip metadata, locations, accommodations
+ * and routes without geometry. Cost data and the rest of the stored trip stay on the server.
+ */
+export function buildAdminCalendarTrip(trip: Trip): Trip {
+  return {
+    id: trip.id,
+    title: trip.title,
+    description: trip.description,
+    startDate: trip.startDate,
+    endDate: trip.endDate,
+    isArchived: trip.isArchived,
+    locations: trip.locations,
+    routes: trip.routes.map(toCalendarRoute),
+    accommodations: trip.accommodations,
   };
 }

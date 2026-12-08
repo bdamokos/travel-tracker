@@ -2,7 +2,8 @@ import { formatLocalDateInput, parseDateAsLocalDay } from '@/app/lib/localDateUt
 import { filterTravelDataForServer } from '@/app/lib/serverPrivacyUtils';
 import { SHADOW_LOCATION_PREFIX } from '@/app/lib/shadowConstants';
 import { normalizeMapTravelData, toMapRouteSegment } from '@/app/lib/mapRouteTransform';
-import { loadUnifiedTripData } from '@/app/lib/unifiedDataService';
+import { cache } from 'react';
+import { loadUnifiedTripDataForRender } from '@/app/lib/unifiedDataService';
 import { loadShadowTrip } from '@/app/lib/shadowTripStorage';
 import type { UnifiedTripData } from '@/app/lib/dataMigration';
 import type { JourneyPeriod, Location, MapTravelData, ShadowTrip, Transportation } from '@/app/types';
@@ -186,11 +187,15 @@ export function buildAdminMapTravelData(
   return transformedData;
 }
 
-export async function loadMapTravelDataForServer(
+/**
+ * Map view data for a server render, memoized per request (React cache) on top of a per-request
+ * trip load, so generateMetadata and the page (public and admin variants) parse the trip once.
+ */
+export const loadMapTravelDataForServer = cache(async function loadMapTravelDataForServer(
   tripId: string,
   isAdmin: boolean
 ): Promise<MapTravelData | null> {
-  const unifiedData = await loadUnifiedTripData(tripId);
+  const unifiedData = await loadUnifiedTripDataForRender(tripId);
   if (!unifiedData) {
     return null;
   }
@@ -201,4 +206,4 @@ export async function loadMapTravelDataForServer(
 
   const shadowTrip = await loadShadowTrip(tripId);
   return buildAdminMapTravelData(unifiedData, shadowTrip);
-}
+});
