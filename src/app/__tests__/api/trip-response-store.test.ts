@@ -281,7 +281,7 @@ describe('stored trip GET responses (tripResponseStore)', () => {
     }
     expect(publicText).toContain('SENTINEL_PUBLIC_INN');
     expect(admin.headers.get('cache-control')).toBe('no-store');
-    expect(pub.headers.get('cache-control')).toBe('public, max-age=0, s-maxage=86400, stale-while-revalidate=604800');
+    expect(pub.headers.get('cache-control')).toBe('public, max-age=0, s-maxage=600, stale-while-revalidate=600');
     expect(admin.headers.get('etag')).toMatch(/^"[A-Za-z0-9_-]+"$/);
     expect(admin.headers.get('etag')).not.toBe(pub.headers.get('etag'));
 

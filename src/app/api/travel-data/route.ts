@@ -17,7 +17,7 @@ import { buildTripEtag, ifNoneMatchSatisfied, statTripFile } from '@/app/lib/tri
 import { getJsonContentType, getTripResponse, removeTripResponses } from '@/app/lib/tripResponseStore';
 
 const DEBUG_TRAVEL_DATA = process.env.DEBUG_TRAVEL_DATA === 'true';
-const PUBLIC_TRAVEL_DATA_CACHE_CONTROL = 'public, max-age=0, s-maxage=86400, stale-while-revalidate=604800';
+const PUBLIC_TRAVEL_DATA_CACHE_CONTROL = 'public, max-age=0, s-maxage=600, stale-while-revalidate=600';
 const PRIVATE_TRAVEL_DATA_CACHE_CONTROL = 'no-store';
 const SAFE_TRIP_ID_PATTERN = /^[A-Za-z0-9]+$/;
 // Bump when the GET response shape or privacy filtering changes so older validators stop matching.
