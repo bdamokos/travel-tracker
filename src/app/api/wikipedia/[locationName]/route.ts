@@ -91,10 +91,11 @@ export async function GET(
     };
 
     // Public requests are cache-only to avoid turning the public API into an
-    // unauthenticated Wikipedia fetch-and-write proxy.
+    // unauthenticated Wikipedia fetch-and-write proxy. They accept expired articles: the cache is
+    // refreshed when trips are saved, not by a startup preloader, and a week-old summary beats none.
     const wikipediaData = isAdminRequest
       ? await wikipediaService.getLocationData(location, forceRefresh, locale)
-      : await wikipediaService.getCachedData(location);
+      : await wikipediaService.getCachedData(location, { allowExpired: true });
 
     if (!wikipediaData) {
       return NextResponse.json({

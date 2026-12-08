@@ -110,7 +110,7 @@ describe('coordinate API boundaries', () => {
     expect(weatherService.getWeatherForecast).toHaveBeenCalledWith([48, -0.5], 1);
     const response = await getWikipedia(queryRequest('wikipedia/Paris', '+48.', '-.5'), wikipediaParams());
     expect(response.status).toBe(200);
-    expect(wikipediaService.getCachedData).toHaveBeenCalledWith(expect.objectContaining({ coordinates: [48, -0.5] }));
+    expect(wikipediaService.getCachedData).toHaveBeenCalledWith(expect.objectContaining({ coordinates: [48, -0.5] }), { allowExpired: true });
     expect(wikipediaService.getLocationData).not.toHaveBeenCalled();
   });
 

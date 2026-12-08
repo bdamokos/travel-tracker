@@ -158,7 +158,8 @@ describe('wikipedia API boundary', () => {
         name: 'Paris',
         coordinates: [48.8566, 2.3522],
         wikipediaRef: 'Paris',
-      })
+      }),
+      { allowExpired: true }
     );
   });
 

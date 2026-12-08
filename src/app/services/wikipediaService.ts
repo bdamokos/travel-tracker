@@ -343,7 +343,10 @@ class WikipediaService {
   /**
    * Get cached Wikipedia data for a location
    */
-  async getCachedData(location: Location): Promise<StoredWikipediaData | null> {
+  async getCachedData(
+    location: Location,
+    options: { allowExpired?: boolean } = {}
+  ): Promise<StoredWikipediaData | null> {
     try {
       await this.ensureDataDirectory();
       
@@ -362,8 +365,8 @@ class WikipediaService {
         return null;
       }
       
-      // Check if cache is expired
-      if (isCacheExpired(parsedData.lastFetched, this.config.cache.refreshIntervalDays)) {
+      // Check if cache is expired (callers that cannot refresh may accept an expired article)
+      if (!options.allowExpired && isCacheExpired(parsedData.lastFetched, this.config.cache.refreshIntervalDays)) {
         return null;
       }
       
