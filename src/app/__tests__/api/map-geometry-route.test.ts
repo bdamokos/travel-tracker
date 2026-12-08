@@ -2,8 +2,8 @@
  * @jest-environment node
  */
 
-import { existsSync, readdirSync } from 'fs';
-import { rm, writeFile } from 'fs/promises';
+import { existsSync, readFileSync, readdirSync } from 'fs';
+import { rename, rm, utimes, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { NextRequest } from 'next/server';
 
@@ -11,8 +11,8 @@ import { GET } from '@/app/api/map/[tripId]/geometry/route';
 import { getDataDir } from '@/app/lib/dataDirectory';
 import { getUnifiedTripFilePath } from '@/app/lib/dataFilePaths';
 import { loadMapTravelDataForServer } from '@/app/lib/mapShadowData';
-import { getMapPageData } from '@/app/lib/publicMapModelStore';
-import type { MapGeometryPayload } from '@/app/lib/publicMapModel';
+import { getMapPageData, RETIRED_GRACE_MS } from '@/app/lib/publicMapModelStore';
+import { buildMapArtifacts, type MapGeometryPayload } from '@/app/lib/publicMapModel';
 import type { MapTravelData } from '@/app/types';
 
 jest.mock('@/app/lib/server-domains', () => ({
@@ -145,7 +145,7 @@ describe('GET /api/map/[tripId]/geometry', () => {
     expect(publicResponse.headers.get('location')).toContain(`v=${publicPage!.map.version}`);
   });
 
-  it('builds a new version when the trip file changes and removes the old one', async () => {
+  it('builds a new version when the trip file changes and keeps serving the old one during its grace period', async () => {
     const first = await getMapPageData(TRIP_ID, 'public');
     mockLoad.mockImplementation(async (_tripId, isAdmin) => buildMapData(isAdmin ? 'admin' : 'public', 0.5));
     await writeTripFile('{"version":2,"changed":true}');
@@ -153,11 +153,122 @@ describe('GET /api/map/[tripId]/geometry', () => {
     const second = await getMapPageData(TRIP_ID, 'public');
     expect(second!.map.version).not.toBe(first!.map.version);
     expect(mockLoad).toHaveBeenCalledTimes(2);
-    expect(readdirSync(join(derivedDir(), 'public')).filter(entry => !entry.startsWith('.'))).toHaveLength(1);
+    const entries = readdirSync(join(derivedDir(), 'public')).filter(entry => !entry.startsWith('.'));
+    expect(entries).toHaveLength(2);
 
+    // An edge-cached page still embeds the first version: its detail geometry stays available.
+    const retained = await call(request(`?v=${first!.map.version}&lod=1`));
+    expect(retained.status).toBe(200);
+    expect(retained.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    expect(retained.headers.get('etag')).toBe(`"${first!.map.version}-1"`);
+    expect(((await retained.json()) as MapGeometryPayload).v).toBe(first!.map.version);
+
+    // After the grace period the old version is gone and requests follow the current one.
+    const retiredEntry = entries.find(entry => readFileSync(join(derivedDir(), 'public', entry, 'version'), 'utf-8') === first!.map.version);
+    const expired = new Date(Date.now() - RETIRED_GRACE_MS - 60_000);
+    await utimes(join(derivedDir(), 'public', retiredEntry!, '.retired'), expired, expired);
     const stale = await call(request(`?v=${first!.map.version}&lod=1`));
     expect(stale.status).toBe(307);
     expect(stale.headers.get('location')).toContain(`v=${second!.map.version}`);
+
+    // The next build removes expired entries.
+    await writeTripFile('{"version":3}');
+    await getMapPageData(TRIP_ID, 'public');
+    expect(existsSync(join(derivedDir(), 'public', retiredEntry!))).toBe(false);
+  });
+
+  it('does not store a model read before a save under the key of the saved file', async () => {
+    let loads = 0;
+    mockLoad.mockImplementation(async (_tripId, isAdmin) => {
+      loads += 1;
+      const data = buildMapData(isAdmin ? 'admin' : 'public', loads === 1 ? 0 : 0.5);
+      if (loads === 1) {
+        // A save renames a new file into place while the first build is still loading.
+        const temp = `${getUnifiedTripFilePath(TRIP_ID)}.tmp`;
+        await writeFile(temp, '{"version":2,"saved":"during load"}');
+        await rename(temp, getUnifiedTripFilePath(TRIP_ID));
+      }
+      return data;
+    });
+
+    const page = await getMapPageData(TRIP_ID, 'public');
+    // The build noticed the save and rebuilt from the saved file.
+    expect(loads).toBe(2);
+    const expected = await getMapPageData(TRIP_ID, 'public');
+    expect(page!.map.version).toBe(expected!.map.version);
+    expect(loads).toBe(2);
+
+    // The served and stored model is the saved content, not what the first load read.
+    expect(page!.map.version).not.toBe(buildMapArtifacts(buildMapData('public', 0), 'public').page.map.version);
+    expect(page!.map.version).toBe(buildMapArtifacts(buildMapData('public', 0.5), 'public').page.map.version);
+    const stored = readdirSync(join(derivedDir(), 'public')).filter(entry => !entry.startsWith('.'));
+    expect(stored).toHaveLength(1);
+    expect(readFileSync(join(derivedDir(), 'public', stored[0], 'version'), 'utf-8')).toBe(page!.map.version);
+  });
+
+  it('serves a trip that keeps changing without caching it', async () => {
+    let loads = 0;
+    mockLoad.mockImplementation(async (_tripId, isAdmin) => {
+      loads += 1;
+      await writeTripFile(`{"version":${loads + 10}}`);
+      return buildMapData(isAdmin ? 'admin' : 'public', loads);
+    });
+
+    const page = await getMapPageData(TRIP_ID, 'public');
+    expect(page).not.toBeNull();
+    expect(loads).toBe(2);
+    expect(existsSync(join(derivedDir(), 'public'))
+      ? readdirSync(join(derivedDir(), 'public')).filter(entry => !entry.startsWith('.'))
+      : []).toHaveLength(0);
+  });
+
+  it('rebuilds and replaces a damaged page instead of rebuilding on every request', async () => {
+    await getMapPageData(TRIP_ID, 'public');
+    const [entry] = readdirSync(join(derivedDir(), 'public')).filter(name => !name.startsWith('.'));
+    await writeFile(join(derivedDir(), 'public', entry, 'page.json'), '');
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const rebuilt = await getMapPageData(TRIP_ID, 'public');
+    expect(rebuilt).not.toBeNull();
+    expect(mockLoad).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(readFileSync(join(derivedDir(), 'public', entry, 'page.json'), 'utf-8')).map.version)
+      .toBe(rebuilt!.map.version);
+
+    await getMapPageData(TRIP_ID, 'public');
+    expect(mockLoad).toHaveBeenCalledTimes(2);
+  });
+
+  it('rebuilds when the build identity changes (a deploy), even if the trip did not', async () => {
+    const previous = process.env.TRAVEL_TRACKER_BUILD_ID;
+    try {
+      process.env.TRAVEL_TRACKER_BUILD_ID = 'build-a';
+      await getMapPageData(TRIP_ID, 'public');
+      process.env.TRAVEL_TRACKER_BUILD_ID = 'build-b';
+      await getMapPageData(TRIP_ID, 'public');
+      expect(mockLoad).toHaveBeenCalledTimes(2);
+    } finally {
+      if (previous === undefined) delete process.env.TRAVEL_TRACKER_BUILD_ID;
+      else process.env.TRAVEL_TRACKER_BUILD_ID = previous;
+    }
+  });
+
+  it('serves the public model on the admin host when the embed asks for it', async () => {
+    const publicPage = await getMapPageData(TRIP_ID, 'public');
+    const response = await call(request(`?v=${publicPage!.map.version}&lod=1&variant=public`, {
+      host: 'admin.example.test',
+    }));
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
+    const payload = (await response.json()) as MapGeometryPayload;
+    expect(payload.v).toBe(publicPage!.map.version);
+    expect(JSON.stringify(payload)).not.toContain('PLANNED-SECRET');
+
+    const redirect = await call(request('?v=old&lod=1&variant=public', { host: 'admin.example.test' }));
+    expect(redirect.status).toBe(307);
+    expect(redirect.headers.get('location')).toBe(
+      `/api/map/${TRIP_ID}/geometry?v=${publicPage!.map.version}&lod=1&variant=public`
+    );
+    expect(redirect.headers.get('cache-control')).toBe('private, no-store');
   });
 
   it('builds once for concurrent requests', async () => {

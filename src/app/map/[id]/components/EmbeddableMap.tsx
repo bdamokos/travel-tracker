@@ -44,6 +44,8 @@ const TIKTOK_ICON_MARKUP = getTikTokIconMarkup({
 interface EmbeddableMapProps {
   model: MapViewModel;
   debug?: boolean;
+  /** Set when the page renders the public model on any host (embed), so detail geometry matches it. */
+  publicGeometry?: boolean;
 }
 
 type LeafletModule = typeof import('leaflet');
@@ -77,8 +79,8 @@ if (typeof window !== 'undefined') {
 
 const TILE_LAYER_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 
-const getMapGeometryRequestUrl = (tripId: string, version: string, lod: number): string =>
-  `/api/map/${encodeURIComponent(tripId)}/geometry?v=${encodeURIComponent(version)}&lod=${lod}`;
+const getMapGeometryRequestUrl = (tripId: string, version: string, lod: number, publicGeometry: boolean): string =>
+  `/api/map/${encodeURIComponent(tripId)}/geometry?v=${encodeURIComponent(version)}&lod=${lod}${publicGeometry ? '&variant=public' : ''}`;
 
 const isGeometryPayload = (value: unknown): value is MapGeometryPayload => {
   if (!value || typeof value !== 'object') return false;
@@ -399,7 +401,7 @@ const generateLocationsLegendLabel = (): string => {
   `;
 };
 
-const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ model, debug = false }) => {
+const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ model, debug = false, publicGeometry = false }) => {
   const mapRef = useRef<L.Map | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const collapsedByUserRef = useRef<Set<string>>(new Set());
@@ -1248,7 +1250,7 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ model, debug = false }) =
       if (target <= loadedDetailLevel || requestedDetailLevels.has(target)) return;
 
       requestedDetailLevels.add(target);
-      fetch(getMapGeometryRequestUrl(model.id, model.version, target))
+      fetch(getMapGeometryRequestUrl(model.id, model.version, target, publicGeometry))
         .then(response => (response.ok ? response.json() : null))
         .then((payload: unknown) => {
           if (isGeometryPayload(payload)) {
@@ -1425,7 +1427,7 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ model, debug = false }) =
         mapRef.current = null;
       }
     };
-  }, [model, debug, L, registerMarkerElement, unregisterMarkerElement]);
+  }, [model, debug, publicGeometry, L, registerMarkerElement, unregisterMarkerElement]);
 
   return (
     <div className="relative h-full w-full" style={{ minHeight: '400px' }}>

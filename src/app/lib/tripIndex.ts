@@ -2,7 +2,8 @@
  * Trip index sidecars: small per-trip summaries derived from `trip-*.json`.
  *
  * Each summary lives in `<dataDir>/.derived/trip-index/<trip file name>` and records the source
- * file's mtime and size. A summary whose key no longer matches the source is rebuilt on the next
+ * file's mtime and size plus the build identity (summaries hold public-filtered updates, so a deploy
+ * that changes the filters rebuilds them). A summary whose key no longer matches is rebuilt on the next
  * read (single-flight per source version) and replaced atomically (temp file + rename), so saves
  * invalidate it without any explicit hook. Nothing here keeps parsed trips in process memory.
  */
@@ -11,6 +12,7 @@ import { createHash } from 'crypto';
 import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'fs/promises';
 import { basename, join } from 'path';
 import type { TripUpdate } from '@/app/types';
+import { getBuildIdentity } from './buildIdentity';
 import { getDataDir } from './dataDirectory';
 import { getUnifiedTripFilePath } from './dataFilePaths';
 import { isUnifiedFormat } from './dataMigration';
@@ -59,6 +61,8 @@ export type TripSummary = {
 
 type TripIndexRecord = {
   v: number;
+  /** Build identity (getBuildIdentity) of the code that wrote the summary. */
+  b?: string;
   mtimeMs: number;
   size: number;
   ino: number;
@@ -106,12 +110,13 @@ export async function statTripFile(tripId: string): Promise<TripFileVersion | nu
 }
 
 /**
- * A strong entity tag for a response derived only from the trip file version and the given salt
- * (response kind, host mode, origin, code version).
+ * A strong entity tag for a response derived only from the trip file version, the running build
+ * (so a deploy that changes filtering or format never answers 304 for an old body) and the given
+ * salt (response kind, host mode, origin, format version).
  */
 export function buildTripEtag(version: TripFileVersion, ...salt: string[]): string {
   const hash = createHash('sha256')
-    .update([version.mtimeMs, version.size, version.ino, ...salt].join('\u0000'))
+    .update([version.mtimeMs, version.size, version.ino, getBuildIdentity(), ...salt].join('\u0000'))
     .digest('base64url')
     .slice(0, 27);
   return `"${hash}"`;
@@ -219,6 +224,7 @@ async function buildAndStore(
   if (after && sameVersion(after, version)) {
     await writeIndexRecordAtomically(indexPath, {
       v: TRIP_INDEX_VERSION,
+      b: getBuildIdentity(),
       mtimeMs: version.mtimeMs,
       size: version.size,
       ino: version.ino,
@@ -238,6 +244,7 @@ async function getSummaryForFile(fileName: string): Promise<TripSummary | null> 
   if (
     record &&
     record.v === TRIP_INDEX_VERSION &&
+    record.b === getBuildIdentity() &&
     sameVersion(record, version)
   ) {
     return record.summary;

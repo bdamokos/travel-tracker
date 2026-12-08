@@ -48,7 +48,7 @@ export default async function EmbedPage({ params }: { params: Promise<{ id: stri
       </div>
     
       <div className={styles.mapContainer}>
-        <EmbeddableMap model={mapModel} />
+        <EmbeddableMap model={mapModel} publicGeometry />
         <div className={styles.attribution}>
           <a href={getMapUrl(mapModel.id)} target="_blank" rel="noopener">
             View full map

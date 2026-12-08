@@ -131,6 +131,28 @@ describe('trip index sidecars', () => {
     expect(tripFileReads).toBe(2);
   });
 
+  it('rebuilds when the build identity changes (a deploy), even if the trip did not', async () => {
+    const previous = process.env.TRAVEL_TRACKER_BUILD_ID;
+    try {
+      writeFileSync(tripPath(), JSON.stringify(buildTrip('AAAA')));
+      process.env.TRAVEL_TRACKER_BUILD_ID = 'build-a';
+      const { getTripSummary, buildTripEtag } = await loadModule();
+      const version = { mtimeMs: 1, size: 2, ino: 3 };
+      const etagA = buildTripEtag(version, 'public');
+      await getTripSummary(TRIP_ID);
+      await getTripSummary(TRIP_ID);
+      expect(tripFileReads).toBe(1);
+
+      process.env.TRAVEL_TRACKER_BUILD_ID = 'build-b';
+      await getTripSummary(TRIP_ID);
+      expect(tripFileReads).toBe(2);
+      expect(buildTripEtag(version, 'public')).not.toBe(etagA);
+    } finally {
+      if (previous === undefined) delete process.env.TRAVEL_TRACKER_BUILD_ID;
+      else process.env.TRAVEL_TRACKER_BUILD_ID = previous;
+    }
+  });
+
   it('rebuilds when the trip file size changes', async () => {
     writeFileSync(tripPath(), JSON.stringify(buildTrip('Short')));
     const { getTripSummary } = await loadModule();
