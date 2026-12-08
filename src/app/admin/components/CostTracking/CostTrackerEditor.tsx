@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useMemo, useCallback } from 'react';
+import dynamic from 'next/dynamic';
 import {
   Accommodation,
   CostTrackingData,
@@ -23,8 +24,9 @@ import ExpenseManager from '@/app/admin/components/CostTracking/ExpenseManager';
 import CostSummaryDashboard from '@/app/admin/components/CostTracking/CostSummaryDashboard';
 import ExpenseLeaderboards from '@/app/admin/components/CostTracking/ExpenseLeaderboards';
 import ExportDataMenu from '@/app/admin/components/CostTracking/ExportDataMenu';
-import YnabImportForm from '@/app/admin/components/YnabImportForm';
-import YnabMappingManager from '@/app/admin/components/YnabMappingManager';
+// The YNAB dialogs (and their parsing code) load only when one is first opened.
+const YnabImportForm = dynamic(() => import('@/app/admin/components/YnabImportForm'), { ssr: false });
+const YnabMappingManager = dynamic(() => import('@/app/admin/components/YnabMappingManager'), { ssr: false });
 import YnabSetup from '@/app/admin/components/YnabSetup';
 import {
   applyAllocationSegmentsToSources,
@@ -210,6 +212,10 @@ export default function CostTrackerEditor({
   // YNAB Import state
   const [showYnabImport, setShowYnabImport] = useState(false);
   const [showYnabMappings, setShowYnabMappings] = useState(false);
+  const [ynabMappingsOpened, setYnabMappingsOpened] = useState(false);
+  if (showYnabMappings && !ynabMappingsOpened) {
+    setYnabMappingsOpened(true);
+  }
   const [showYnabSetup, setShowYnabSetup] = useState(false);
   
 
@@ -800,13 +806,15 @@ export default function CostTrackerEditor({
         onClose={() => setShowYnabSetup(false)}
       />
       
-      {/* YNAB Mapping Manager Modal */}
-      <YnabMappingManager
-        isOpen={showYnabMappings}
-        costData={costData}
-        onSave={handleYnabMappingsSave}
-        onClose={() => setShowYnabMappings(false)}
-      />
+      {/* YNAB Mapping Manager Modal: mounted on first open, then kept so its state survives closing */}
+      {ynabMappingsOpened && (
+        <YnabMappingManager
+          isOpen={showYnabMappings}
+          costData={costData}
+          onSave={handleYnabMappingsSave}
+          onClose={() => setShowYnabMappings(false)}
+        />
+      )}
     </div>
   );
 }

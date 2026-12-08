@@ -4,7 +4,7 @@ import { Location } from '@/app/types';
 import { formatDuration } from '@/app/lib/durationUtils';
 import { formatUtcDate } from '@/app/lib/dateUtils';
 import TikTokIcon from '@/app/components/icons/TikTokIcon';
-import { buildWikipediaReferenceUrl, parseWikipediaReference } from '@/app/lib/wikipediaUtils';
+import { buildWikipediaReferenceUrl, parseWikipediaReference } from '@/app/lib/wikipediaReference';
 
 interface LocationDisplayProps {
   location: Location;

@@ -6,7 +6,7 @@ import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/cost-tracking/[id]/ynab-process/route';
 import { isAdminDomain } from '@/app/lib/server-domains';
 import { loadUnifiedTripData, updateCostData } from '@/app/lib/unifiedDataService';
-import { createTransactionHash } from '@/app/lib/ynabUtils';
+import { createTransactionHash } from '@/app/lib/ynabTransactionHash';
 import type { YnabCategoryMapping, YnabImportData, YnabTransaction } from '@/app/types';
 
 jest.mock('fs/promises', () => ({ readFile: jest.fn() }));
