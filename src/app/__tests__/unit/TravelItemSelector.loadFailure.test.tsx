@@ -1,6 +1,7 @@
 import { render, waitFor } from '@testing-library/react';
 
 import TravelItemSelector from '@/app/admin/components/TravelItemSelector';
+import { invalidateTravelItems } from '@/app/lib/travelItemsCache';
 
 jest.mock('@/app/hooks/useExpenseLinks', () => ({
   useExpenseLinks: () => ({
@@ -14,6 +15,7 @@ describe('TravelItemSelector load failures', () => {
   const originalFetch = global.fetch;
 
   afterEach(() => {
+    invalidateTravelItems();
     global.fetch = originalFetch;
     jest.restoreAllMocks();
   });

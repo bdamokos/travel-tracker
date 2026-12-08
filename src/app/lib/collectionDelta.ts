@@ -15,16 +15,84 @@ export const isRecord = (value: unknown): value is Record<string, unknown> =>
 export const isValidId = (value: unknown): value is string =>
   typeof value === 'string' && value.trim().length > 0;
 
-const withDateSerialization = (_key: string, value: unknown): unknown =>
-  value instanceof Date ? value.toISOString() : value;
-
-export const serialize = (value: unknown): string => JSON.stringify(value, withDateSerialization) ?? 'null';
+// Date#toJSON already yields toISOString(), so a plain stringify matches the old date replacer
+// byte for byte without calling a function for every value.
+export const serialize = (value: unknown): string => JSON.stringify(value) ?? 'null';
 
 export const cloneSerializable = <T>(value: T): T => {
   if (typeof globalThis.structuredClone === 'function') {
     return globalThis.structuredClone(value);
   }
   return JSON.parse(serialize(value), dateReviver) as T;
+};
+
+/**
+ * Large geometry arrays stored under these keys are shared, not copied, by
+ * `snapshotSharingGeometry` and compared by reference first. Nothing edits
+ * them in place: editors replace the whole array when geometry changes.
+ */
+const SHARED_ARRAY_KEYS = new Set(['routePoints']);
+const SHARED_ARRAY_PLACEHOLDER = '\u0000shared-array';
+
+const cloneValueSharingGeometry = (value: unknown, key: string): unknown => {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (SHARED_ARRAY_KEYS.has(key)) {
+      return value;
+    }
+    return value.map((item, index) => cloneValueSharingGeometry(item, String(index)));
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime());
+  }
+  if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) {
+    return cloneSerializable(value);
+  }
+  const copy: Record<string, unknown> = {};
+  for (const [childKey, child] of Object.entries(value as Record<string, unknown>)) {
+    copy[childKey] = cloneValueSharingGeometry(child, childKey);
+  }
+  return copy;
+};
+
+/**
+ * Deep copy for a last-saved snapshot: every object, array and Date is copied so
+ * in-place edits of the live state cannot leak into the snapshot, except the
+ * geometry arrays named in SHARED_ARRAY_KEYS, which are shared by reference.
+ */
+export const snapshotSharingGeometry = <T>(value: T): T =>
+  cloneValueSharingGeometry(value, '') as T;
+
+const serializeForComparison = (value: unknown): { text: string; shared: unknown[] } => {
+  const shared: unknown[] = [];
+  const text =
+    JSON.stringify(value, (key, child: unknown) => {
+      if (SHARED_ARRAY_KEYS.has(key) && Array.isArray(child)) {
+        shared.push(child);
+        return SHARED_ARRAY_PLACEHOLDER;
+      }
+      return child;
+    }) ?? 'null';
+  return { text, shared };
+};
+
+/**
+ * Same answer as `serialize(a) === serialize(b)`, but geometry arrays that are
+ * the same reference are not serialised at all.
+ */
+export const serializesEqual = (previous: unknown, current: unknown): boolean => {
+  if (previous === current) return true;
+
+  const left = serializeForComparison(previous);
+  const right = serializeForComparison(current);
+  if (left.text !== right.text || left.shared.length !== right.shared.length) {
+    return false;
+  }
+  return left.shared.every(
+    (array, index) => array === right.shared[index] || serialize(array) === serialize(right.shared[index])
+  );
 };
 
 export const hasCollectionChanges = <T extends EntityWithId>(delta?: CollectionDelta<T>): boolean => {
@@ -49,7 +117,7 @@ export const createCollectionDelta = <T extends EntityWithId>(
   const updated = current.filter((item) => {
     const previousItem = previousMap.get(item.id);
     if (!previousItem) return false;
-    return serialize(previousItem) !== serialize(item);
+    return !serializesEqual(previousItem, item);
   });
   const removedIds = previous.filter((item) => !currentMap.has(item.id)).map((item) => item.id);
 

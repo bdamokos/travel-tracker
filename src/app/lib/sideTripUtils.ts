@@ -1,7 +1,10 @@
 import { Location } from '@/app/types';
 
-type LocationRange = {
-  location: Location;
+/** The fields side-trip detection reads; full `Location`s and picker summaries both fit. */
+type DatedLocation = Pick<Location, 'id' | 'date'> & { endDate?: Location['endDate'] };
+
+type LocationRange<T extends DatedLocation = Location> = {
+  location: T;
   start: Date;
   end: Date;
 };
@@ -25,7 +28,7 @@ const toCalendarDay = (value: string | Date): Date => {
   return new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
 };
 
-const getLocationRange = (location: Location): LocationRange | null => {
+const getLocationRange = <T extends DatedLocation>(location: T): LocationRange<T> | null => {
   const start = toCalendarDay(location.date);
   if (Number.isNaN(start.getTime())) {
     return null;
@@ -46,12 +49,12 @@ const getLocationRange = (location: Location): LocationRange | null => {
  * A side trip is defined as any location fully contained within the duration of another
  * location. When multiple base candidates exist, the longest duration (or earliest) wins.
  */
-export function buildSideTripMap(locations: Location[]): Map<string, Location> {
+export function buildSideTripMap<T extends DatedLocation = Location>(locations: T[]): Map<string, T> {
   const ranges = locations
-    .map(getLocationRange)
-    .filter((range): range is LocationRange => range !== null);
+    .map((location) => getLocationRange(location))
+    .filter((range): range is LocationRange<T> => range !== null);
 
-  const sideTripMap = new Map<string, Location>();
+  const sideTripMap = new Map<string, T>();
 
   ranges.forEach(range => {
     const containingLocations = ranges.filter(candidate => {
@@ -66,7 +69,7 @@ export function buildSideTripMap(locations: Location[]): Map<string, Location> {
       return;
     }
 
-    const base = containingLocations.reduce<LocationRange | null>((selected, candidate) => {
+    const base = containingLocations.reduce<LocationRange<T> | null>((selected, candidate) => {
       if (!selected) return candidate;
       const selectedDuration = selected.end.getTime() - selected.start.getTime();
       const candidateDuration = candidate.end.getTime() - candidate.start.getTime();

@@ -45,13 +45,19 @@ interface ExistingTrip {
  *          geocodeLocation, and wrappers for map URL, duration calculation, and expense-link utilities).
  */
 export function useTripEditor(tripId: string | null) {
-  const cachedTravelSnapshot = tripId ? getCachedTravelData(tripId) : null;
+  // Read the cache and build the last-saved snapshot once, not on every render.
+  const [cachedTravelSnapshot] = useState<TravelData | null>(() =>
+    tripId ? getCachedTravelData(tripId) : null
+  );
+  const [initialLastSavedSnapshot] = useState<TravelData | null>(() =>
+    cachedTravelSnapshot ? snapshotTravelData(cachedTravelSnapshot) : null
+  );
   const [mode, setMode] = useState<'create' | 'edit' | 'list'>('list');
   const [existingTrips, setExistingTrips] = useState<ExistingTrip[]>([]);
   const [loading, setLoading] = useState(true);
   const [autoSaving, setAutoSaving] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
-  const [travelData, setTravelData] = useState<TravelData>(
+  const [travelData, setTravelData] = useState<TravelData>(() =>
     cachedTravelSnapshot ?? {
       title: '',
       description: '',
@@ -65,21 +71,8 @@ export function useTripEditor(tripId: string | null) {
   );
   const [costData, setCostData] = useState<CostTrackingData | null>(null);
   const [travelLookup, setTravelLookup] = useState<ExpenseTravelLookup | null>(null);
-  const lastSavedTravelDataRef = useRef<TravelData | null>(
-    cachedTravelSnapshot ? snapshotTravelData(cachedTravelSnapshot) : null
-  );
-  const currentTravelDataRef = useRef<TravelData>(
-    cachedTravelSnapshot ?? {
-      title: '',
-      description: '',
-      startDate: getTodayLocalDay(),
-      endDate: getTodayLocalDay(),
-      instagramUsername: '',
-      locations: [],
-      routes: [],
-      accommodations: []
-    }
-  );
+  const lastSavedTravelDataRef = useRef<TravelData | null>(initialLastSavedSnapshot);
+  const currentTravelDataRef = useRef<TravelData>(travelData);
   
   const [currentLocation, setCurrentLocation] = useState<Partial<Location>>({
     name: '',
@@ -762,11 +755,11 @@ export function useTripEditor(tripId: string | null) {
         caption: newInstagramPost.caption || ''
       };
 
-      const updatedLocations = [...travelData.locations];
-      updatedLocations[locationIndex].instagramPosts = [
-        ...(updatedLocations[locationIndex].instagramPosts || []),
-        post
-      ];
+      const updatedLocations = travelData.locations.map((location, index) =>
+        index === locationIndex
+          ? { ...location, instagramPosts: [...(location.instagramPosts || []), post] }
+          : location
+      );
       
       setTravelData(prev => ({ ...prev, locations: updatedLocations }));
       setNewInstagramPost({ url: '', caption: '' });
@@ -782,11 +775,11 @@ export function useTripEditor(tripId: string | null) {
         caption: newTikTokPost.caption || ''
       };
 
-      const updatedLocations = [...travelData.locations];
-      updatedLocations[locationIndex].tikTokPosts = [
-        ...(updatedLocations[locationIndex].tikTokPosts || []),
-        post
-      ];
+      const updatedLocations = travelData.locations.map((location, index) =>
+        index === locationIndex
+          ? { ...location, tikTokPosts: [...(location.tikTokPosts || []), post] }
+          : location
+      );
 
       setTravelData(prev => ({ ...prev, locations: updatedLocations }));
       setNewTikTokPost({ url: '', caption: '' });
@@ -803,11 +796,11 @@ export function useTripEditor(tripId: string | null) {
         excerpt: newBlogPost.excerpt || ''
       };
 
-      const updatedLocations = [...travelData.locations];
-      updatedLocations[locationIndex].blogPosts = [
-        ...(updatedLocations[locationIndex].blogPosts || []),
-        post
-      ];
+      const updatedLocations = travelData.locations.map((location, index) =>
+        index === locationIndex
+          ? { ...location, blogPosts: [...(location.blogPosts || []), post] }
+          : location
+      );
       
       setTravelData(prev => ({ ...prev, locations: updatedLocations }));
       setNewBlogPost({ title: '', url: '', excerpt: '' });

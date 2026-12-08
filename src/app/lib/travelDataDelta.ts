@@ -7,7 +7,8 @@ import {
   hasCollectionChanges,
   isCollectionDeltaShape,
   isRecord,
-  serialize
+  serialize,
+  snapshotSharingGeometry
 } from '@/app/lib/collectionDelta';
 
 export type TravelDataDelta = {
@@ -130,4 +131,6 @@ export const isTravelDataDelta = (value: unknown): value is TravelDataDelta => {
   return true;
 };
 
-export const snapshotTravelData = (data: TravelData): TravelData => cloneSerializable(data);
+// Shares routePoints arrays with the live state (they are only ever replaced, never edited in
+// place) so snapshots and delta comparison stay cheap on trips with large geometry.
+export const snapshotTravelData = (data: TravelData): TravelData => snapshotSharingGeometry(data);

@@ -1,5 +1,4 @@
 import { YnabTransaction, ProcessedYnabTransaction, YnabTransactionFilterResult, YnabImportData } from '@/app/types';
-import { createHash } from 'crypto';
 
 export interface YnabParseResult {
   transactions: YnabTransaction[];
@@ -57,17 +56,6 @@ export function consumeLegacyImportedHash(legacyCounts: Map<string, number>, has
   }
 
   return true;
-}
-
-/**
- * Produces a deterministic fingerprint for a YNAB transaction used for deduplication.
- *
- * @param transaction - Transaction whose `Date`, `Payee`, `Category`, `Outflow`, and `Inflow` fields are used to build the fingerprint.
- * @returns A lowercase hexadecimal SHA-256 digest representing the transaction's fingerprint.
- */
-export function createTransactionHash(transaction: YnabTransaction): string {
-  const hashString = `${transaction.Date}|${transaction.Payee}|${transaction.Category}|${transaction.Outflow}|${transaction.Inflow}`;
-  return createHash('sha256').update(hashString).digest('hex');
 }
 
 /**
