@@ -23,7 +23,7 @@ import { buildTripUpdates } from './tripUpdates';
 import { ConflictError, NotFoundError, ValidationError } from './errors';
 import { mergeYnabConfigForStorage } from './ynabConfigSecurity';
 import { listTripSummaries } from './tripIndex';
-import { scheduleWikipediaRefreshForSavedLocations } from './wikipediaSaveRefresh';
+import { collectTripLocations, scheduleWikipediaRefreshForSavedLocations } from './wikipediaSaveRefresh';
 
 const getDataDirPath = () => getDataDir();
 const getBackupDirPath = () => join(getDataDirPath(), 'backups');
@@ -749,7 +749,10 @@ export async function updateTravelData(tripId: string, travelUpdates: Record<str
   }
 
   await saveUnifiedTripData(updated);
-  scheduleWikipediaRefreshForSavedLocations(existing?.travelData?.locations, updated.travelData?.locations);
+  scheduleWikipediaRefreshForSavedLocations(
+    collectTripLocations(existing?.travelData),
+    collectTripLocations(updated.travelData)
+  );
   return updated;
 }
 
