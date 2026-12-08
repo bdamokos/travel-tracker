@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { updateTravelData, loadUnifiedTripData, deleteTripWithBackup } from '@/app/lib/unifiedDataService';
-import { filterTravelDataForServer } from '@/app/lib/serverPrivacyUtils';
 import { isAdminHost } from '@/app/lib/server-domains';
 import { requireAdminDomain } from '@/app/lib/adminRouteGuard';
 import { validateAndNormalizeCompositeRoute } from '@/app/lib/compositeRouteValidation';
@@ -14,11 +13,15 @@ import {
 import { normalizeTransportationType } from '@/app/lib/routeUtils';
 import type { TravelData } from '@/app/types';
 import { parseDateAsLocalDay } from '@/app/lib/localDateUtils';
+import { buildTripEtag, ifNoneMatchSatisfied, statTripFile } from '@/app/lib/tripIndex';
+import { getJsonContentType, getTripResponse, removeTripResponses } from '@/app/lib/tripResponseStore';
 
 const DEBUG_TRAVEL_DATA = process.env.DEBUG_TRAVEL_DATA === 'true';
-const PUBLIC_TRAVEL_DATA_CACHE_CONTROL = 'public, max-age=0, s-maxage=86400, stale-while-revalidate=604800';
+const PUBLIC_TRAVEL_DATA_CACHE_CONTROL = 'public, max-age=0, s-maxage=600, stale-while-revalidate=600';
 const PRIVATE_TRAVEL_DATA_CACHE_CONTROL = 'no-store';
 const SAFE_TRIP_ID_PATTERN = /^[A-Za-z0-9]+$/;
+// Bump when the GET response shape or privacy filtering changes so older validators stop matching.
+const TRAVEL_DATA_ETAG_VERSION = 'travel-data-v1';
 
 type RouteSegmentPayload = {
   from: string;
@@ -212,60 +215,42 @@ export async function GET(request: NextRequest) {
       );
     }
     
-    // Use unified data service
-    const unifiedData = await loadUnifiedTripData(id);
-    
-    if (!unifiedData) {
+    const host = request.headers.get('host');
+    const isAdmin = isAdminHost(host);
+    const cacheControl = isAdmin
+      ? PRIVATE_TRAVEL_DATA_CACHE_CONTROL
+      : PUBLIC_TRAVEL_DATA_CACHE_CONTROL;
+
+    // The response depends only on the trip file and the host mode, so the file's stat is a
+    // validator: unchanged trips answer 304 before the file is read or parsed.
+    const version = await statTripFile(id);
+    const etag = version
+      ? buildTripEtag(version, TRAVEL_DATA_ETAG_VERSION, isAdmin ? 'admin' : 'public')
+      : null;
+    if (etag && ifNoneMatchSatisfied(request.headers.get('if-none-match'), etag)) {
+      return new NextResponse(null, {
+        status: 304,
+        headers: { 'Cache-Control': cacheControl, ETag: etag }
+      });
+    }
+
+    // The body is stored per trip file version (tripResponseStore), so the trip is parsed and
+    // serialized once per save rather than on every request.
+    const result = await getTripResponse(id, isAdmin ? 'travel-data-admin' : 'travel-data-public', host);
+
+    if (result.status === 'missing') {
       console.log('[GET] Trip %s not found', id);
       return NextResponse.json(
         { error: 'Travel data not found' },
         { status: 404 }
       );
     }
-    
-    if (DEBUG_TRAVEL_DATA) {
-      console.log('[GET] Loading trip %s, has %d routes', id, unifiedData.travelData?.routes?.length || 0);
-      unifiedData.travelData?.routes?.forEach(
-        (route: { id: string; routePoints?: [number, number][] }, index: number) => {
-          const routePointsCount = route.routePoints ? route.routePoints.length : 0;
-          console.log('[GET] Route %d (%s): %d route points', index, route.id, routePointsCount);
-        }
-      );
-    }
-    
-    // Return the travel data portion for backward compatibility, including accommodations
-    const travelData = {
-      id: unifiedData.id,
-      title: unifiedData.title,
-      description: unifiedData.description,
-      startDate: unifiedData.startDate,
-      endDate: unifiedData.endDate,
-      instagramUsername: unifiedData.travelData?.instagramUsername,
-      locations: unifiedData.travelData?.locations || [],
-      routes: unifiedData.travelData?.routes || [],
-      days: unifiedData.travelData?.days,
-      accommodations: unifiedData.accommodations || [],
-      publicUpdates: unifiedData.publicUpdates || []
-    };
-    
-    // Apply server-side privacy filtering based on domain
-    const host = request.headers.get('host');
-    const filteredData = filterTravelDataForServer(travelData, host);
-    
-    if (DEBUG_TRAVEL_DATA && filteredData.routes) {
-      filteredData.routes.forEach((route: { id: string; routePoints?: [number, number][] }, index: number) => {
-        const routePointsCount = route.routePoints ? route.routePoints.length : 0;
-        console.log('[GET] After filtering - Route %d (%s): %d route points', index, route.id, routePointsCount);
-      });
-    }
-    
-    const cacheControl = isAdminHost(host)
-      ? PRIVATE_TRAVEL_DATA_CACHE_CONTROL
-      : PUBLIC_TRAVEL_DATA_CACHE_CONTROL;
 
-    return NextResponse.json(filteredData, {
+    return new NextResponse(result.body, {
       headers: {
-        'Cache-Control': cacheControl
+        'Content-Type': getJsonContentType(),
+        'Cache-Control': cacheControl,
+        ...(etag ? { ETag: etag } : {})
       }
     });
   } catch (error) {
@@ -649,6 +634,7 @@ export async function DELETE(request: NextRequest) {
     
     // Delete trip with backup
     await deleteTripWithBackup(id);
+    await removeTripResponses(id);
     
     return NextResponse.json({ 
       success: true, 

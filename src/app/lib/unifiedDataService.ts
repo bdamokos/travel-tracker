@@ -5,7 +5,8 @@
  * both travel and cost data, while maintaining backwards compatibility
  */
 
-import { readFile, writeFile, readdir, unlink, access, mkdir, rename } from 'fs/promises';
+import { readFile, writeFile, unlink, access, mkdir, rename } from 'fs/promises';
+import { cache } from 'react';
 import { basename, dirname, join } from 'path';
 import {
   UnifiedTripData,
@@ -21,6 +22,8 @@ import { dateReviver } from './jsonDateReviver';
 import { buildTripUpdates } from './tripUpdates';
 import { ConflictError, NotFoundError, ValidationError } from './errors';
 import { mergeYnabConfigForStorage } from './ynabConfigSecurity';
+import { listTripSummaries } from './tripIndex';
+import { collectTripLocations, scheduleWikipediaRefreshForSavedLocations } from './wikipediaSaveRefresh';
 
 const getDataDirPath = () => getDataDir();
 const getBackupDirPath = () => join(getDataDirPath(), 'backups');
@@ -482,6 +485,13 @@ export async function loadUnifiedTripData(tripId: string): Promise<UnifiedTripDa
 }
 
 /**
+ * loadUnifiedTripData memoized for one server render (React cache), so generateMetadata and the
+ * page share a single parse. Use only in server components: the result is shared and must not be
+ * mutated, and nothing is kept across requests.
+ */
+export const loadUnifiedTripDataForRender = cache(loadUnifiedTripData);
+
+/**
  * Saves data in unified format
  */
 export async function saveUnifiedTripData(data: UnifiedTripData): Promise<void> {
@@ -521,12 +531,10 @@ export async function saveUnifiedTripData(data: UnifiedTripData): Promise<void> 
   }
 }
 
-/**
- * Lists all trips (unified and legacy)
- */
-export async function listAllTrips(): Promise<Array<{
+export type TripListEntry = {
   id: string;
   title: string;
+  description: string;
   startDate: string;
   endDate: string;
   createdAt: string;
@@ -534,73 +542,38 @@ export async function listAllTrips(): Promise<Array<{
   hasCost: boolean;
   isUnified: boolean;
   locationCount: number;
+  travelLocationCount: number;
   accommodationCount: number;
   publicAccommodationCount: number;
   routeCount: number;
-}>> {
+};
+
+/**
+ * Lists all unified trips from their index sidecars (see tripIndex.ts), parsing a trip file
+ * only when its sidecar is missing or stale.
+ */
+export async function listAllTrips(): Promise<TripListEntry[]> {
   try {
-    const files = await readdir(getDataDirPath());
-    const trips = new Map<string, {
-      id: string;
-      title: string;
-      startDate: string;
-      endDate: string;
-      createdAt: string;
-      hasTravel: boolean;
-      hasCost: boolean;
-      isUnified: boolean;
-      locationCount: number;
-      accommodationCount: number;
-      publicAccommodationCount: number;
-      routeCount: number;
-    }>();
+    const summaries = await listTripSummaries();
+    const trips = new Map<string, TripListEntry>();
 
-    // Process unified files only
-    const unifiedFiles = files.filter(f => f.startsWith('trip-') && f.endsWith('.json'));
-    for (const file of unifiedFiles) {
-      const content = await readFile(join(getDataDirPath(), file), 'utf-8');
-      const data = JSON.parse(content);
-
-      if (isUnifiedFormat(data)) {
-        const locationCount =
-          (Array.isArray(data.travelData?.locations) ? data.travelData.locations.length : 0) +
-          (Array.isArray(data.travelData?.days)
-            ? data.travelData.days.reduce(
-                (sum: number, day: { locations?: unknown[] }) => sum + (day.locations?.length || 0),
-                0
-              )
-            : 0);
-
-        const routeCount =
-          (Array.isArray(data.travelData?.routes) ? data.travelData.routes.length : 0) +
-          (Array.isArray(data.travelData?.days)
-            ? data.travelData.days.reduce(
-                (sum: number, day: { transportation?: unknown }) => sum + (day.transportation ? 1 : 0),
-                0
-              )
-            : 0);
-
-        const accommodations = Array.isArray(data.accommodations) ? data.accommodations : [];
-        const accommodationCount = accommodations.length;
-        const publicAccommodationCount = accommodations.filter(
-          (accommodation: { isAccommodationPublic?: boolean }) => accommodation.isAccommodationPublic
-        ).length;
-
-        trips.set(data.id, {
-          id: data.id,
-          title: data.title,
-          startDate: data.startDate,
-          endDate: data.endDate,
-          createdAt: data.createdAt,
-          hasTravel: !!data.travelData,
-          hasCost: !!data.costData,
-          isUnified: true,
-          locationCount,
-          accommodationCount,
-          publicAccommodationCount,
-          routeCount
-        });
-      }
+    for (const summary of summaries) {
+      trips.set(summary.id, {
+        id: summary.id,
+        title: summary.title,
+        description: summary.description,
+        startDate: summary.startDate,
+        endDate: summary.endDate,
+        createdAt: summary.createdAt,
+        hasTravel: summary.hasTravel,
+        hasCost: summary.hasCost,
+        isUnified: true,
+        locationCount: summary.locationCount,
+        travelLocationCount: summary.travelLocationCount,
+        accommodationCount: summary.accommodationCount,
+        publicAccommodationCount: summary.publicAccommodationCount,
+        routeCount: summary.routeCount
+      });
     }
 
     return Array.from(trips.values()).sort((a, b) =>
@@ -611,8 +584,6 @@ export async function listAllTrips(): Promise<Array<{
     return [];
   }
 }
-
-
 
 /**
  * Updates travel data in unified format
@@ -778,6 +749,10 @@ export async function updateTravelData(tripId: string, travelUpdates: Record<str
   }
 
   await saveUnifiedTripData(updated);
+  scheduleWikipediaRefreshForSavedLocations(
+    collectTripLocations(existing?.travelData),
+    collectTripLocations(updated.travelData)
+  );
   return updated;
 }
 

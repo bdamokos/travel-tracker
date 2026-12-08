@@ -13,7 +13,7 @@ import { Expense, BudgetItem, YnabCategoryMapping, YnabTransaction } from '@/app
 import { writeFile, unlink } from 'fs/promises';
 import { join } from 'path';
 import { getDataDir } from '@/app/lib/dataDirectory';
-import { createTransactionHash } from '@/app/lib/ynabUtils';
+import { createTransactionHash } from '@/app/lib/ynabTransactionHash';
 
 // Mock the admin domain check
 jest.mock('@/app/lib/server-domains', () => ({

@@ -4,8 +4,8 @@ import { headers } from 'next/headers';
 import Link from 'next/link';
 import { TripCalendar } from '@/app/components/TripCalendar';
 import TripUpdates from '@/app/components/TripUpdates';
-import { loadUnifiedTripData } from '@/app/lib/unifiedDataService';
-import { buildPublicCalendarTrip } from '@/app/lib/calendarPrivacy';
+import { loadUnifiedTripDataForRender } from '@/app/lib/unifiedDataService';
+import { buildAdminCalendarTrip, buildPublicCalendarTrip } from '@/app/lib/calendarPrivacy';
 import { isAdminHost } from '@/app/lib/server-domains';
 import { loadShadowTrip } from '@/app/lib/shadowTripStorage';
 import { filterNonOverlappingShadowPlans } from '@/app/lib/mapShadowData';
@@ -26,7 +26,7 @@ export async function generateMetadata({
   params: Promise<{ tripId: string }>;
 }): Promise<Metadata> {
   const { tripId } = await params;
-  const tripData = await loadUnifiedTripData(tripId);
+  const tripData = await loadUnifiedTripDataForRender(tripId);
 
   if (!tripData) {
     return {
@@ -46,7 +46,7 @@ export async function generateMetadata({
 }
 
 async function loadTripDataWithShadow(tripId: string, isAdmin: boolean) {
-  const tripData = await loadUnifiedTripData(tripId);
+  const tripData = await loadUnifiedTripDataForRender(tripId);
 
   if (!tripData) {
     return null;
@@ -155,7 +155,8 @@ export default async function TripCalendarPage({ params }: CalendarPageProps) {
 
   // In admin/planning mode, show all data including shadow data
   // In public mode, filter for public locations only
-  const displayTrip = isAdmin ? trip : buildPublicCalendarTrip(trip);
+  // Both view models leave out route geometry and cost data, which the calendar never reads.
+  const displayTrip = isAdmin ? buildAdminCalendarTrip(trip) : buildPublicCalendarTrip(trip);
 
   const updates = isAdmin
     ? tripData.publicUpdates

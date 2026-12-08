@@ -1,18 +1,19 @@
 import nextConfig from '../../../../next.config';
 
-const getHeaderValue = async (source: string, key: string): Promise<string | undefined> => {
+const getSources = async (): Promise<string[]> => {
   const headers = await nextConfig.headers?.();
-  const route = headers?.find(entry => entry.source === source);
-  return route?.headers.find(header => header.key === key)?.value;
+  return (headers ?? []).map(entry => entry.source);
 };
 
 describe('next cache headers', () => {
-  it('does not allow shared caches for host-sensitive map and calendar pages', async () => {
-    await expect(getHeaderValue('/map/:id*', 'Cache-Control')).resolves.toBe('no-store');
-    await expect(getHeaderValue('/calendars/:tripId*', 'Cache-Control')).resolves.toBe('no-store');
+  it('leaves host-sensitive pages to the runtime proxy instead of build-time headers', async () => {
+    const sources = await getSources();
+    for (const source of ['/map/:id*', '/embed/:id*', '/maps', '/calendars/:tripId*']) {
+      expect(sources).not.toContain(source);
+    }
   });
 
-  it('keeps embeddable public maps cacheable', async () => {
-    await expect(getHeaderValue('/embed/:id*', 'Cache-Control')).resolves.toContain('public');
+  it('lets the proxy see RSC flight headers and the _rsc query so it can mark them no-store', () => {
+    expect(nextConfig.skipProxyUrlNormalize).toBe(true);
   });
 });

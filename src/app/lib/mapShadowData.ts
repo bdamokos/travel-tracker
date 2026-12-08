@@ -186,10 +186,13 @@ export function buildAdminMapTravelData(
   return transformedData;
 }
 
-export async function loadMapTravelDataForServer(
-  tripId: string,
-  isAdmin: boolean
-): Promise<MapTravelData | null> {
+/**
+ * Map view data read from disk on every call, deliberately without request memoisation (React
+ * cache): the map model store stats the trip before and after this read and files the result under
+ * that key, so a copy loaded earlier in the request (before a save) must never come back here. The
+ * finished page is memoised per request by `loadMapPageData`, and builds happen only on a miss.
+ */
+export async function loadMapTravelData(tripId: string, isAdmin: boolean): Promise<MapTravelData | null> {
   const unifiedData = await loadUnifiedTripData(tripId);
   if (!unifiedData) {
     return null;

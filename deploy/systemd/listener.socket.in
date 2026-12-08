@@ -1,0 +1,17 @@
+# Rendered by remote-deploy.sh install-units; edit the template in the repo, not the installed copy.
+# Holds the @ROLE@ port while the app is stopped; the first connection starts the proxy (and with it
+# the container). Connections wait in the backlog until the app is ready.
+[Unit]
+Description=Travel Tracker @ROLE@ listener on @LISTEN@
+
+[Socket]
+ListenStream=@LISTEN@
+Service=@PREFIX@-@ROLE@-proxy.service
+# When a wake fails (container missing, readiness timeout), reset the waiting connections instead of
+# leaving them queued: a queued connection re-triggers the proxy at once, systemd then hits the
+# trigger limit and the socket stops listening for good. With this, each failed wake costs one 502
+# and the socket stays armed.
+FlushPending=yes
+
+[Install]
+WantedBy=sockets.target

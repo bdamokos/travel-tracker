@@ -9,8 +9,9 @@ import 'leaflet/dist/leaflet.css';
 import { findClosestLocationToCurrentDate, formatDateRange, getLocationTemporalDistanceDays } from '@/app/lib/dateUtils';
 import { mergeLocationVisits, type MergedLocationVisit } from '@/app/lib/locationVisitUtils';
 import { getRouteStyle, transportationConfig } from '@/app/lib/routeUtils';
-import { getLeafMapRouteSegments, resolveMapRouteSegmentPoints } from '@/app/lib/mapRouteDisplay';
-import type { MapTravelData } from '@/app/types';
+import { decodePolyline } from '@/app/lib/polyline';
+import { createDetailLevelLoader } from '@/app/lib/mapDetailLevelLoader';
+import type { MapGeometryPayload, MapViewModel } from '@/app/lib/publicMapModel';
 import { toWeatherPointKey } from '@/app/lib/weatherPointKey';
 import { bindPopupTodayWeather, createDailyTodayWeatherStores, type TodayWeatherBlock } from '@/app/lib/todayWeatherClient';
 import {
@@ -42,9 +43,53 @@ const TIKTOK_ICON_MARKUP = getTikTokIconMarkup({
 });
 
 interface EmbeddableMapProps {
-  travelData: MapTravelData;
+  model: MapViewModel;
   debug?: boolean;
+  /** Set when the page renders the public model on any host (embed), so detail geometry matches it. */
+  publicGeometry?: boolean;
 }
+
+type LeafletModule = typeof import('leaflet');
+
+let leafletPromise: Promise<LeafletModule> | null = null;
+
+/** Loads Leaflet once per page; started at module evaluation so the chunk downloads during hydration. */
+const loadLeaflet = (): Promise<LeafletModule> => {
+  if (!leafletPromise) {
+    leafletPromise = import('leaflet').then((leaflet) => {
+      // Fix Leaflet icon issues
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      delete (leaflet.Icon.Default.prototype as any)._getIconUrl;
+      leaflet.Icon.Default.mergeOptions({
+        iconRetinaUrl: '/images/marker-icon-2x.png',
+        iconUrl: '/images/marker-icon.png',
+        shadowUrl: '/images/marker-shadow.png',
+      });
+      return leaflet;
+    });
+    leafletPromise.catch(() => {
+      leafletPromise = null;
+    });
+  }
+  return leafletPromise;
+};
+
+if (typeof window !== 'undefined') {
+  void loadLeaflet().catch(() => undefined);
+}
+
+const TILE_LAYER_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+
+const getMapGeometryRequestUrl = (tripId: string, version: string, lod: number, publicGeometry: boolean): string =>
+  `/api/map/${encodeURIComponent(tripId)}/geometry?v=${encodeURIComponent(version)}&lod=${lod}${publicGeometry ? '&variant=public' : ''}`;
+
+const isGeometryPayload = (value: unknown): value is MapGeometryPayload => {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<MapGeometryPayload>;
+  return typeof candidate.v === 'string'
+    && typeof candidate.lod === 'number'
+    && Array.isArray(candidate.lines);
+};
 
 const escapeHTML = (value: string) =>
   value
@@ -226,6 +271,8 @@ const generateRouteDebugPopupHTML = (params: {
   from: string;
   to: string;
   pointsCount: number;
+  drawnPointsCount: number;
+  detailLevel: number;
   pointSource: 'segment-routePoints' | 'endpoint-fallback';
   firstPoint?: [number, number];
   lastPoint?: [number, number];
@@ -256,7 +303,7 @@ const generateRouteDebugPopupHTML = (params: {
         <div><strong>Segment:</strong> ${escapeHTML(params.segmentId)} (${escapeHTML(params.segmentType)})</div>
         <div><strong>From/To:</strong> ${escapeHTML(params.from)} → ${escapeHTML(params.to)}</div>
         ${params.date ? `<div><strong>Date:</strong> ${escapeHTML(params.date)}</div>` : ''}
-        <div><strong>Points:</strong> ${params.pointsCount}</div>
+        <div><strong>Points:</strong> ${params.pointsCount} stored, ${params.drawnPointsCount} drawn (detail level ${params.detailLevel})</div>
         <div><strong>Point source:</strong> ${escapeHTML(sourceLabel)}</div>
         <div><strong>First point:</strong> ${escapeHTML(firstPoint)}</div>
         <div><strong>Last point:</strong> ${escapeHTML(lastPoint)}</div>
@@ -355,12 +402,12 @@ const generateLocationsLegendLabel = (): string => {
   `;
 };
 
-const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false }) => {
+const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ model, debug = false, publicGeometry = false }) => {
   const mapRef = useRef<L.Map | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const collapsedByUserRef = useRef<Set<string>>(new Set());
-  const [isClient, setIsClient] = useState(false);
-  const [L, setL] = useState<typeof import('leaflet') | null>(null);
+  const [L, setL] = useState<LeafletModule | null>(null);
+  const [isMapReady, setIsMapReady] = useState(false);
   const [mapAnnouncement, setMapAnnouncement] = useState('');
   const [focusCount, setFocusCount] = useState(0);
 
@@ -375,45 +422,11 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
   const focusedMarkerKeyRef = useRef<string | null>(null);
   const popupOpenRef = useRef(false);
 
-  // Simplified - no more client-side route generation
-
-  // Initialize client-side state
   useEffect(() => {
-    let isCurrent = true;
-
-    queueMicrotask(() => {
-      if (isCurrent) {
-        setIsClient(true);
-      }
-    });
-
-    return () => {
-      isCurrent = false;
-    };
-  }, []);
-
-  // Log what route data we received
-  useEffect(() => {
-    console.log(`[EmbeddableMap] Received travel data for trip ${travelData.id} with ${travelData.routes.length} routes`);
-    travelData.routes.forEach((route, index) => {
-      const parentRoutePoints = route.routePoints?.length || 0;
-      const leafSegments = getLeafMapRouteSegments(route);
-      const leafSegmentPoints = leafSegments.reduce(
-        (sum, segment) => sum + resolveMapRouteSegmentPoints(segment).length,
-        0
-      );
-      const leafSegmentsWithOwnPoints = leafSegments.filter(segment => (segment.routePoints?.length || 0) > 0).length;
-      const summary = `[EmbeddableMap] Received route ${index} (${route.id}): parent points=${parentRoutePoints}, leaf segments=${leafSegments.length}, leaf points=${leafSegmentPoints}, segments-with-routePoints=${leafSegmentsWithOwnPoints}`;
-      if (debug) {
-        const leafDetails = leafSegments
-          .map(segment => `${segment.id}:${segment.transportType}:${resolveMapRouteSegmentPoints(segment).length}`)
-          .join(' | ');
-        console.log(`${summary} [${leafDetails}]`);
-      } else {
-        console.log(summary);
-      }
-    });
-  }, [debug, travelData.id, travelData.routes]);
+    if (!debug) return;
+    const storedPoints = model.segments.reduce((sum, segment) => sum + segment.sourcePointCount, 0);
+    console.log(`[EmbeddableMap] Trip ${model.id} (version ${model.version}): ${model.segments.length} leaf segments, ${storedPoints} stored points, ${model.locations.length} locations`);
+  }, [debug, model]);
 
   const updateFocusAnnouncement = useCallback((key: string) => {
     const label = markerLabelRef.current.get(key);
@@ -586,40 +599,40 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
     }
   }, [focusMarkerByIndex]);
 
-  // Load Leaflet dynamically
+  // Leaflet starts downloading at module evaluation; this only waits for it.
   useEffect(() => {
-    if (!isClient) return;
-
-    import('leaflet').then((leaflet) => {
-      setL(leaflet);
-
-      // Fix Leaflet icon issues
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      delete (leaflet.Icon.Default.prototype as any)._getIconUrl;
-      leaflet.Icon.Default.mergeOptions({
-        iconRetinaUrl: '/images/marker-icon-2x.png',
-        iconUrl: '/images/marker-icon.png',
-        shadowUrl: '/images/marker-shadow.png',
+    let isCurrent = true;
+    loadLeaflet()
+      .then((leaflet) => {
+        if (isCurrent) setL(leaflet);
+      })
+      .catch((error) => {
+        console.error('[EmbeddableMap] Failed to load the map library', error);
       });
-    });
-  }, [isClient]);
+    return () => {
+      isCurrent = false;
+    };
+  }, []);
 
   useEffect(() => {
-    if (!containerRef.current || mapRef.current || !L || !isClient) return;
+    if (!containerRef.current || mapRef.current || !L) return;
 
-    // Create map
+    // Create the map at its final view first, so tiles, markers and routes are laid out once.
     const map = L.map(containerRef.current, {
-      center: [20, 0],
-      zoom: 2,
       scrollWheelZoom: true,
     });
+    const initialView = model.initialView;
+    if (initialView.kind === 'bounds') {
+      map.fitBounds(L.latLngBounds(initialView.bounds), { padding: [20, 20], animate: false });
+    } else {
+      map.setView(initialView.center, initialView.zoom, { animate: false });
+    }
 
-    // Add tile layer
-    const tileLayerUrl = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
     const attribution = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
-    L.tileLayer(tileLayerUrl, {
-      attribution: attribution
+    L.tileLayer(TILE_LAYER_URL, {
+      attribution,
+      crossOrigin: true,
     }).addTo(map);
 
     map.on('popupopen', () => { popupOpenRef.current = true; });
@@ -730,9 +743,9 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
 
     // Add markers for locations with grouping + spiderfy
     // Find the location closest to current date
-    const mergedLocations = mergeLocationVisits(travelData.locations);
+    const mergedLocations = mergeLocationVisits(model.locations);
 
-    const closestLocation = findClosestLocationToCurrentDate(travelData.locations);
+    const closestLocation = findClosestLocationToCurrentDate(model.locations);
 
     type GroupItem = MergedLocationVisit;
     type Group = { key: string; center: [number, number]; items: GroupItem[] };
@@ -907,37 +920,80 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
       mergedLocations.map(location => toWeatherPointKey(location.coordinates))
     );
 
-    const attachPopupAndEnrich = async (marker: L.Marker, location: GroupItem) => {
+    // Wikipedia extracts are fetched lazily (first popup open or keyboard focus), once per
+    // location for the map's lifetime, so zooming and re-grouping never fetch again.
+    const wikipediaByLocation = new globalThis.Map<string, WikipediaPopupData | null>();
+    const wikipediaRequests = new globalThis.Map<string, Promise<void>>();
+
+    const loadWikipedia = (location: GroupItem): Promise<void> => {
+      const existing = wikipediaRequests.get(location.key);
+      if (existing) return existing;
+
+      const wikipediaParams = new URLSearchParams({
+        lat: location.coordinates[0].toString(),
+        lon: location.coordinates[1].toString()
+      });
+      const wikipediaRef = location.visits.find(visit => visit.wikipediaRef?.trim())?.wikipediaRef;
+      const trimmedWikipediaRef = wikipediaRef?.trim();
+      if (trimmedWikipediaRef) {
+        wikipediaParams.set('wikipediaRef', trimmedWikipediaRef);
+      }
+      const wikipediaLocationName = location.name.trim() || location.name;
+
+      const request = fetch(`/api/wikipedia/${encodeURIComponent(wikipediaLocationName)}?${wikipediaParams.toString()}`)
+        .then(async (response) => {
+          if (!response.ok) {
+            wikipediaByLocation.set(location.key, null);
+            return;
+          }
+          const wikipediaResponse = await response.json();
+          wikipediaByLocation.set(
+            location.key,
+            wikipediaResponse.success && wikipediaResponse.data ? wikipediaResponse.data : null
+          );
+        })
+        .catch((error) => {
+          // Allow a later popup to try again after a network failure.
+          wikipediaRequests.delete(location.key);
+          console.error('Failed to fetch Wikipedia data for', location.name, error);
+        });
+      wikipediaRequests.set(location.key, request);
+      return request;
+    };
+
+    const attachPopupAndEnrich = (marker: L.Marker, location: GroupItem) => {
       const pointKey = toWeatherPointKey(location.coordinates);
       const todayWeather = todayWeatherStores.current();
-      let wikipediaData: WikipediaPopupData | undefined;
-      const renderPopup = () => generatePopupHTML(location, wikipediaData, todayWeather.get(pointKey));
+      const renderPopup = () => generatePopupHTML(
+        location,
+        wikipediaByLocation.get(location.key) ?? undefined,
+        todayWeather.get(pointKey)
+      );
       marker.bindPopup(renderPopup(), { maxWidth: 400, className: 'wikipedia-popup' });
 
       bindPopupTodayWeather(marker, todayWeather, pointKey, renderPopup);
 
-      try {
-        const wikipediaParams = new URLSearchParams({
-          lat: location.coordinates[0].toString(),
-          lon: location.coordinates[1].toString()
-        });
-        const wikipediaRef = location.visits.find(visit => visit.wikipediaRef?.trim())?.wikipediaRef;
-        const trimmedWikipediaRef = wikipediaRef?.trim();
-        if (trimmedWikipediaRef) {
-          wikipediaParams.set('wikipediaRef', trimmedWikipediaRef);
-        }
-        const wikipediaLocationName = location.name.trim() || location.name;
-        const response = await fetch(`/api/wikipedia/${encodeURIComponent(wikipediaLocationName)}?${wikipediaParams.toString()}`);
-        if (response.ok && !isDisposed) {
-          const wikipediaResponse = await response.json();
-          if (wikipediaResponse.success && wikipediaResponse.data) {
-            wikipediaData = wikipediaResponse.data;
+      const enrich = () => {
+        if (wikipediaByLocation.has(location.key)) return;
+        void loadWikipedia(location).then(() => {
+          if (!isDisposed && wikipediaByLocation.get(location.key)) {
             marker.setPopupContent(renderPopup());
           }
-        }
-      } catch (error) {
-        console.error('Failed to fetch Wikipedia data for', location.name, error);
-      }
+        });
+      };
+      marker.on('popupopen', enrich);
+
+      // Keyboard users get the extract prefetched on focus; Leaflet recreates the icon element
+      // whenever the marker is added again (for example after toggling the layer).
+      let focusTarget: HTMLElement | null = null;
+      const attachFocusPrefetch = () => {
+        focusTarget?.removeEventListener('focus', enrich);
+        const element = marker.getElement();
+        focusTarget = element?.querySelector<HTMLElement>('.travel-marker-interactive') ?? element ?? null;
+        focusTarget?.addEventListener('focus', enrich);
+      };
+      attachFocusPrefetch();
+      marker.on('add', attachFocusPrefetch);
     };
     const collapseGroup = (groupKey: string) => {
       const state = groupLayers.get(groupKey);
@@ -1107,68 +1163,116 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
 
     map.on('zoomend', onViewChange);
 
-    // Add routes grouped by transport type
+    // Add routes grouped by transport type: the coarse overview now, finer levels on zoom.
     const usedTransportTypes = new Set<keyof typeof transportationConfig>();
-    travelData.routes.forEach((route) => {
-      const segments = getLeafMapRouteSegments(route);
+    let loadedDetailLevel = 0;
+    const segmentPolylines: Array<L.Polyline | null> = model.segments.map((segment, index) => {
+      const routePoints = decodePolyline(model.overview[index] ?? '');
+      if (routePoints.length === 0) return null;
 
-      segments.forEach((segment) => {
-        const routePoints = resolveMapRouteSegmentPoints(segment);
-        // Normalize transport type to a valid key, fallback to 'other' if unknown
-        const transportKey = (segment.transportType in transportationConfig
-          ? segment.transportType
-          : 'other') as keyof typeof transportationConfig;
-        const routeStyle = getRouteStyle(transportKey);
+      // Normalize transport type to a valid key, fallback to 'other' if unknown
+      const transportKey = (segment.transportType in transportationConfig
+        ? segment.transportType
+        : 'other') as keyof typeof transportationConfig;
+      const routeStyle = getRouteStyle(transportKey);
 
-        if (routePoints.length === 0) return;
+      // Get or create layer group for this transport type
+      let layerGroup = routeLayersByType.get(transportKey);
+      if (!layerGroup) {
+        layerGroup = L.layerGroup().addTo(map);
+        routeLayersByType.set(transportKey, layerGroup);
+      }
+      usedTransportTypes.add(transportKey);
 
-        // Get or create layer group for this transport type
-        let layerGroup = routeLayersByType.get(transportKey);
-        if (!layerGroup) {
-          layerGroup = L.layerGroup().addTo(map);
-          routeLayersByType.set(transportKey, layerGroup);
-        }
-        usedTransportTypes.add(transportKey);
+      const polyline = L.polyline(routePoints, {
+        color: routeStyle.color,
+        weight: routeStyle.weight,
+        opacity: routeStyle.opacity,
+        dashArray: routeStyle.dashArray,
+        interactive: debug,
+      }).addTo(layerGroup);
 
-        const polyline = L.polyline(routePoints, {
-          color: routeStyle.color,
-          weight: routeStyle.weight,
-          opacity: routeStyle.opacity,
-          dashArray: routeStyle.dashArray
-        }).addTo(layerGroup);
-
-        if (debug) {
-          polyline.on('click', (event) => {
-            const pointSource = (segment.routePoints?.length || 0) > 0
-              ? 'segment-routePoints'
-              : 'endpoint-fallback';
-            const debugPopup = generateRouteDebugPopupHTML({
-              parentRouteId: route.id,
-              parentRouteType: route.transportType,
-              segmentId: segment.id,
-              segmentType: segment.transportType,
-              from: segment.from,
-              to: segment.to,
-              date: segment.date,
-              pointsCount: routePoints.length,
-              pointSource,
-              firstPoint: routePoints[0],
-              lastPoint: routePoints[routePoints.length - 1]
-            });
-
-            L.popup({ maxWidth: 440 })
-              .setLatLng(event.latlng)
-              .setContent(debugPopup)
-              .openOn(map);
+      if (debug) {
+        polyline.on('click', (event) => {
+          const drawnPoints = polyline.getLatLngs() as L.LatLng[];
+          const firstPoint = drawnPoints[0];
+          const lastPoint = drawnPoints[drawnPoints.length - 1];
+          const debugPopup = generateRouteDebugPopupHTML({
+            parentRouteId: segment.routeId,
+            parentRouteType: segment.routeTransportType,
+            segmentId: segment.id,
+            segmentType: segment.transportType,
+            from: segment.from,
+            to: segment.to,
+            date: segment.date,
+            pointsCount: segment.sourcePointCount,
+            drawnPointsCount: drawnPoints.length,
+            detailLevel: loadedDetailLevel,
+            pointSource: segment.pointSource,
+            firstPoint: firstPoint ? [firstPoint.lat, firstPoint.lng] : undefined,
+            lastPoint: lastPoint ? [lastPoint.lat, lastPoint.lng] : undefined
           });
-        }
-      });
+
+          L.popup({ maxWidth: 440 })
+            .setLatLng(event.latlng)
+            .setContent(debugPopup)
+            .openOn(map);
+        });
+      }
+
+      return polyline;
     });
 
+    const applyDetailLevel = (payload: MapGeometryPayload): boolean => {
+      if (
+        isDisposed
+        || payload.v !== model.version
+        || payload.lod <= loadedDetailLevel
+        || payload.lines.length !== segmentPolylines.length
+      ) {
+        return false;
+      }
+      loadedDetailLevel = payload.lod;
+      payload.lines.forEach((line, index) => {
+        if (typeof line !== 'string') return;
+        segmentPolylines[index]?.setLatLngs(decodePolyline(line));
+      });
+      if (debug) {
+        console.log(`[EmbeddableMap] Applied detail level ${payload.lod} for trip ${model.id}`);
+      }
+      return true;
+    };
+
+    // A failed level keeps the coarser geometry and is requested again on a later zoom.
+    const detailLevelLoader = createDetailLevelLoader({
+      detailLevels: model.detailLevels,
+      fetchLevel: async (lod) => {
+        const response = await fetch(getMapGeometryRequestUrl(model.id, model.version, lod, publicGeometry));
+        if (!response.ok) {
+          console.error(`[EmbeddableMap] Detailed route geometry request failed with ${response.status}`);
+          return null;
+        }
+        const payload: unknown = await response.json();
+        return isGeometryPayload(payload) ? payload : null;
+      },
+      applyLevel: applyDetailLevel,
+      onError: (error) => {
+        console.error('[EmbeddableMap] Failed to load detailed route geometry', error);
+      },
+    });
+    const loadDetailForZoom = () => {
+      detailLevelLoader.loadForZoom(map.getZoom());
+    };
+
+    if (segmentPolylines.some(Boolean)) {
+      map.on('zoomend', loadDetailForZoom);
+      loadDetailForZoom();
+    }
+
     // Add start and end point markers
-    if (travelData.locations.length > 0) {
+    if (model.locations.length > 0) {
       // Sort locations by date to find start and end
-      const sortedLocations = [...travelData.locations].sort((a, b) => {
+      const sortedLocations = [...model.locations].sort((a, b) => {
         const dateA = new Date(a.date).getTime();
         const dateB = new Date(b.date).getTime();
         return dateA - dateB;
@@ -1309,53 +1413,26 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
       }
     });
 
-    // Fit map to show all locations
-    if (travelData.locations.length > 0) {
-      const allCoords = travelData.locations.map(loc => loc.coordinates);
-
-      // Add route coordinates (including intermediate sub-route endpoints)
-      travelData.routes.forEach(route => {
-        getLeafMapRouteSegments(route).forEach(segment => {
-          allCoords.push(segment.fromCoords, segment.toCoords);
-        });
-      });
-
-      if (allCoords.length > 1) {
-        const bounds = L.latLngBounds(allCoords.map(coord => L.latLng(coord[0], coord[1])));
-        map.fitBounds(bounds, { padding: [20, 20] });
-      } else if (allCoords.length === 1) {
-        map.setView(allCoords[0], 10);
-      }
-    }
+    setIsMapReady(true);
 
     // Cleanup function
     return () => {
       isDisposed = true;
       todayWeatherStores.dispose();
       map.off('zoomend', onViewChange);
+      map.off('zoomend', loadDetailForZoom);
       clearAllMarkers();
       if (mapRef.current) {
         mapRef.current.remove();
         mapRef.current = null;
       }
     };
-  }, [travelData, L, isClient, registerMarkerElement, unregisterMarkerElement]);
-
-  if (!isClient) {
-    return (
-      <div 
-        className="h-full w-full flex items-center justify-center bg-gray-100 dark:bg-gray-900"
-        style={{ minHeight: '400px' }}
-      >
-        <div className="text-gray-500 dark:text-gray-400">Loading map...</div>
-      </div>
-    );
-  }
+  }, [model, debug, publicGeometry, L, registerMarkerElement, unregisterMarkerElement]);
 
   return (
-    <>
+    <div className="relative h-full w-full" style={{ minHeight: '400px' }}>
       <div id={mapInstructionsId} className="sr-only">
-        Interactive travel map for {travelData.title}. {focusCount} locations available.
+        Interactive travel map for {model.title}. {focusCount} locations available.
         Keyboard controls: Tab and Shift+Tab move between locations and groups. Enter or Space opens a location popup.
         Arrow keys pan the map in each direction. Plus and minus keys zoom in and out.
         Home key jumps to first location, End key jumps to last location.
@@ -1373,12 +1450,20 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ travelData, debug = false
         style={{ minHeight: '400px' }}
         tabIndex={0}
         role="application"
-        aria-label={`Interactive travel map for ${travelData.title}`}
+        aria-label={`Interactive travel map for ${model.title}`}
         aria-describedby={`${mapInstructionsId} ${mapStatusId}`}
         onKeyDown={handleMapKeyDown}
         onFocus={handleMapFocus}
       />
-    </>
+      {!isMapReady && (
+        <div
+          className="absolute inset-0 flex items-center justify-center bg-gray-100 dark:bg-gray-900 pointer-events-none"
+          aria-hidden="true"
+        >
+          <div className="text-gray-600 dark:text-gray-300">Loading map...</div>
+        </div>
+      )}
+    </div>
   );
 };
 

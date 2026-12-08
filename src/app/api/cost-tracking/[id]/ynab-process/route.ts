@@ -12,12 +12,12 @@ import {
 import {
   consumeLegacyImportedHash,
   convertYnabDateToISO,
-  createTransactionHash,
   filterAvailableTransactionsAfterLastImport,
   getLegacyImportedHashCounts,
   getTransactionImportKey,
   updateLastImportedTransaction
 } from '@/app/lib/ynabUtils';
+import { createTransactionHash } from '@/app/lib/ynabTransactionHash';
 import { cleanupTempFile, cleanupOldTempFiles } from '@/app/lib/ynabServerUtils';
 import { isAdminDomain } from '@/app/lib/server-domains';
 import { createExpenseLinkingService } from '@/app/lib/expenseLinkingService';

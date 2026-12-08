@@ -1,0 +1,28 @@
+# Rendered by remote-deploy.sh install-units; edit the template in the repo, not the installed copy.
+# Runs the Travel Tracker container while at least one of its socket proxies is active.
+[Unit]
+Description=Travel Tracker container @CONTAINER@ (started on demand by its socket proxies)
+# Stopped as soon as both proxies have exited after their idle time.
+StopWhenUnneeded=yes
+# A broken container fails fast; stop retrying after 5 failures a minute instead of looping.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+# deploy (remote-deploy.sh) creates the container with `docker compose up --no-start`. `wake` starts it
+# and recreates it from .deployed-image first if a host-wide `docker container prune` removed it.
+Environment=PATH=@DOCKER_DIR@:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/bin/bash @DEPLOY_PATH@/remote-deploy.sh wake
+# The unit lives as long as the container: a crash ends `docker wait`, which stops the proxies, and
+# the next connection starts everything again.
+ExecStart=@DOCKER@ wait @CONTAINER@
+# `docker wait` exits 143 on the SIGTERM of a normal stop; that is not a failure.
+SuccessExitStatus=143
+# Readiness gate: the proxies (After= this unit) start forwarding only once /api/health answers.
+# Keep it well under cloudflared's 120 s connectTimeout.
+ExecStartPost=/bin/sh @DEPLOY_PATH@/systemd/wait-ready.sh 127.0.0.1:@BACKEND_PORT@ @READY_TIMEOUT@
+# ExecStopPost (not ExecStop) also runs when readiness failed, so no container is left behind.
+ExecStopPost=@DOCKER@ stop -t 15 @CONTAINER@
+TimeoutStartSec=@START_TIMEOUT@
+TimeoutStopSec=40

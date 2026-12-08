@@ -20,6 +20,7 @@ import {
   syncOfflineDeltaQueue
 } from '@/app/lib/offlineDeltaSync';
 import { getCachedTravelData, setCachedTravelData } from '@/app/lib/travelDataCache';
+import { usePublishUnsavedEdits } from '@/app/lib/unsavedEdits';
 
 interface ExistingTrip {
   id: string;
@@ -45,13 +46,20 @@ interface ExistingTrip {
  *          geocodeLocation, and wrappers for map URL, duration calculation, and expense-link utilities).
  */
 export function useTripEditor(tripId: string | null) {
-  const cachedTravelSnapshot = tripId ? getCachedTravelData(tripId) : null;
+  // Read the cache and build the last-saved snapshot once, not on every render.
+  const [cachedTravelSnapshot] = useState<TravelData | null>(() =>
+    tripId ? getCachedTravelData(tripId) : null
+  );
+  const [initialLastSavedSnapshot] = useState<TravelData | null>(() =>
+    cachedTravelSnapshot ? snapshotTravelData(cachedTravelSnapshot) : null
+  );
   const [mode, setMode] = useState<'create' | 'edit' | 'list'>('list');
   const [existingTrips, setExistingTrips] = useState<ExistingTrip[]>([]);
   const [loading, setLoading] = useState(true);
   const [autoSaving, setAutoSaving] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
-  const [travelData, setTravelData] = useState<TravelData>(
+  usePublishUnsavedEdits(hasUnsavedChanges || autoSaving);
+  const [travelData, setTravelData] = useState<TravelData>(() =>
     cachedTravelSnapshot ?? {
       title: '',
       description: '',
@@ -65,21 +73,8 @@ export function useTripEditor(tripId: string | null) {
   );
   const [costData, setCostData] = useState<CostTrackingData | null>(null);
   const [travelLookup, setTravelLookup] = useState<ExpenseTravelLookup | null>(null);
-  const lastSavedTravelDataRef = useRef<TravelData | null>(
-    cachedTravelSnapshot ? snapshotTravelData(cachedTravelSnapshot) : null
-  );
-  const currentTravelDataRef = useRef<TravelData>(
-    cachedTravelSnapshot ?? {
-      title: '',
-      description: '',
-      startDate: getTodayLocalDay(),
-      endDate: getTodayLocalDay(),
-      instagramUsername: '',
-      locations: [],
-      routes: [],
-      accommodations: []
-    }
-  );
+  const lastSavedTravelDataRef = useRef<TravelData | null>(initialLastSavedSnapshot);
+  const currentTravelDataRef = useRef<TravelData>(travelData);
   
   const [currentLocation, setCurrentLocation] = useState<Partial<Location>>({
     name: '',
@@ -615,7 +610,9 @@ export function useTripEditor(tripId: string | null) {
         try {
           setAutoSaving(true);
           const success = await autoSaveTravelData();
-          if (success) {
+          // Edits made while this save was in flight are still unsaved: keep the flag (and the
+          // service-worker reload hold) until the save that includes them completes.
+          if (success && currentTravelDataRef.current === travelData) {
             setHasUnsavedChanges(false); // Mark as saved
           }
           setAutoSaving(false);
@@ -762,11 +759,11 @@ export function useTripEditor(tripId: string | null) {
         caption: newInstagramPost.caption || ''
       };
 
-      const updatedLocations = [...travelData.locations];
-      updatedLocations[locationIndex].instagramPosts = [
-        ...(updatedLocations[locationIndex].instagramPosts || []),
-        post
-      ];
+      const updatedLocations = travelData.locations.map((location, index) =>
+        index === locationIndex
+          ? { ...location, instagramPosts: [...(location.instagramPosts || []), post] }
+          : location
+      );
       
       setTravelData(prev => ({ ...prev, locations: updatedLocations }));
       setNewInstagramPost({ url: '', caption: '' });
@@ -782,11 +779,11 @@ export function useTripEditor(tripId: string | null) {
         caption: newTikTokPost.caption || ''
       };
 
-      const updatedLocations = [...travelData.locations];
-      updatedLocations[locationIndex].tikTokPosts = [
-        ...(updatedLocations[locationIndex].tikTokPosts || []),
-        post
-      ];
+      const updatedLocations = travelData.locations.map((location, index) =>
+        index === locationIndex
+          ? { ...location, tikTokPosts: [...(location.tikTokPosts || []), post] }
+          : location
+      );
 
       setTravelData(prev => ({ ...prev, locations: updatedLocations }));
       setNewTikTokPost({ url: '', caption: '' });
@@ -803,11 +800,11 @@ export function useTripEditor(tripId: string | null) {
         excerpt: newBlogPost.excerpt || ''
       };
 
-      const updatedLocations = [...travelData.locations];
-      updatedLocations[locationIndex].blogPosts = [
-        ...(updatedLocations[locationIndex].blogPosts || []),
-        post
-      ];
+      const updatedLocations = travelData.locations.map((location, index) =>
+        index === locationIndex
+          ? { ...location, blogPosts: [...(location.blogPosts || []), post] }
+          : location
+      );
       
       setTravelData(prev => ({ ...prev, locations: updatedLocations }));
       setNewBlogPost({ title: '', url: '', excerpt: '' });
@@ -1000,7 +997,9 @@ export function useTripEditor(tripId: string | null) {
       
       if (response.ok) {
         const result = await response.json();
-        setHasUnsavedChanges(false); // Mark as saved
+        if (currentTravelDataRef.current === travelData) {
+          setHasUnsavedChanges(false); // Mark as saved
+        }
         const savedId: string | undefined = result.id;
         const savedTravelData = savedId && savedId !== travelData.id ? { ...travelData, id: savedId } : travelData;
         lastSavedTravelDataRef.current = snapshotTravelData(savedTravelData);

@@ -6,6 +6,7 @@ import { dateReviver } from '@/app/lib/jsonDateReviver';
 import { applyCostDataDelta, isCostDataDelta, isCostDataDeltaEmpty } from '@/app/lib/costDataDelta';
 import { PRIVATE_JSON_HEADERS, redactYnabConfig } from '@/app/lib/ynabConfigSecurity';
 import type { CostTrackingData } from '@/app/types';
+import { getJsonContentType, getTripResponse } from '@/app/lib/tripResponseStore';
 import { parseDateAsLocalDay } from '@/app/lib/localDateUtils';
 
 
@@ -75,45 +76,19 @@ export async function GET(request: NextRequest) {
     // Clean the ID to handle both cost-prefixed and clean IDs
     const cleanId = id.replace(/^(cost-)+/, '');
     
-    // Load unified trip data
-    const unifiedData = await loadUnifiedTripData(cleanId);
-    if (!unifiedData?.costData) {
+    // Built from the trip once per trip file version and stored (tripResponseStore), with the
+    // trip-boundary validation and redacted YNAB config of buildCostTrackingResponse.
+    const result = await getTripResponse(cleanId, 'cost-tracking', request.headers.get('host'));
+    if (result.status === 'missing') {
       return NextResponse.json(
         { error: 'Cost tracking data not found' },
         { status: 404 }
       );
     }
-    
-    // Validate trip boundaries
-    const validation = validateAllTripBoundaries(unifiedData);
-    if (!validation.isValid) {
-      console.warn('Trip boundary violations detected in trip %s:', cleanId, validation.errors);
-      // Continue processing but log the violations
-    }
-    
-    // Extract cost data in legacy format for backward compatibility
-    // Ensure all expenses belong to this trip (they should due to unified data structure)
-    const costData = {
-      id: `cost-${cleanId}`,
-      tripId: cleanId,
-      tripTitle: unifiedData.title,
-      tripStartDate: unifiedData.startDate,
-      tripEndDate: unifiedData.endDate,
-      overallBudget: unifiedData.costData.overallBudget,
-      reservedBudget: unifiedData.costData.reservedBudget,
-      currency: unifiedData.costData.currency,
-      customCategories: unifiedData.costData.customCategories,
-      countryBudgets: unifiedData.costData.countryBudgets,
-      expenses: unifiedData.costData.expenses, // These are already trip-scoped by design
-      ynabImportData: unifiedData.costData.ynabImportData,
-      ynabConfig: redactYnabConfig(unifiedData.costData.ynabConfig),
-      createdAt: unifiedData.createdAt,
-      updatedAt: unifiedData.updatedAt,
-      // Add validation status for monitoring
-      hasValidationWarnings: !validation.isValid
-    };
-    
-    return NextResponse.json(costData, { headers: PRIVATE_JSON_HEADERS });
+
+    return new NextResponse(result.body, {
+      headers: { 'Content-Type': getJsonContentType(), ...PRIVATE_JSON_HEADERS }
+    });
   } catch (error) {
     console.error('Error loading cost tracking data:', error);
     return NextResponse.json(

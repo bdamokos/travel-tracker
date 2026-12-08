@@ -15,6 +15,7 @@ import {
   syncOfflineDeltaQueue
 } from '@/app/lib/offlineDeltaSync';
 import { getCachedCostTracker, setCachedCostTracker } from '@/app/lib/costTrackerCache';
+import { usePublishUnsavedEdits } from '@/app/lib/unsavedEdits';
 
 function migrateCostData(costData: CostTrackingData): CostTrackingData {
   return {
@@ -44,11 +45,19 @@ export default function CostTrackingPage() {
   const [existingTrips, setExistingTrips] = useState<ExistingTrip[]>([]);
   const [autoSaving, setAutoSaving] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
-  const cachedCostData = !isNewCostTracker && costId ? getCachedCostTracker(costId) : null;
-  
+  usePublishUnsavedEdits(hasUnsavedChanges || autoSaving);
+  // Migrate and snapshot the cached tracker once, not on every render.
+  const [migratedCachedCostData] = useState<CostTrackingData | null>(() => {
+    const cached = !isNewCostTracker && costId ? getCachedCostTracker(costId) : null;
+    return cached ? migrateCostData(cached) : null;
+  });
+  const [initialLastSavedSnapshot] = useState<CostTrackingData | null>(() =>
+    migratedCachedCostData ? snapshotCostData(migratedCachedCostData) : null
+  );
+
   const [costData, setCostData] = useState<CostTrackingData>(() => (
-    cachedCostData
-      ? migrateCostData(cachedCostData)
+    migratedCachedCostData
+      ? migratedCachedCostData
       : {
           id: '',
           tripId: '',
@@ -66,9 +75,7 @@ export default function CostTrackingPage() {
   ));
 
   const [selectedTrip, setSelectedTrip] = useState<ExistingTrip | null>(null);
-  const lastSavedCostDataRef = useRef<CostTrackingData | null>(
-    cachedCostData ? snapshotCostData(migrateCostData(cachedCostData)) : null
-  );
+  const lastSavedCostDataRef = useRef<CostTrackingData | null>(initialLastSavedSnapshot);
   const currentCostDataRef = useRef<CostTrackingData>(costData);
 
   // Check admin access
@@ -363,7 +370,8 @@ export default function CostTrackingPage() {
         try {
           setAutoSaving(true);
           const success = await autoSaveCostData();
-          if (success) {
+          // Edits made while this save was in flight are still unsaved.
+          if (success && currentCostDataRef.current === costData) {
             setHasUnsavedChanges(false);
           }
           setAutoSaving(false);

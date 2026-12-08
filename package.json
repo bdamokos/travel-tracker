@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "a11y:contrast": "node tools/a11y/color-contrast.mjs",
+    "perf:bench": "node tools/perf/run-all.mjs",
+    "perf:compare": "node tools/perf/compare.mjs",
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
