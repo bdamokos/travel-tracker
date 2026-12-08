@@ -44,8 +44,8 @@ services:
     restart: unless-stopped
     networks:
       - travel-network
-    # Bounds a render burst so it swaps this app, not the rest of the shared Pi.
-    mem_limit: 1g
+    # No memory limit: a full-size admin session peaked at about 1.13 GB RSS (perf benchmark,
+    # 8 Dec 2026), above any limit that would still protect the shared Pi.
     healthcheck: *always-on-healthcheck
 
   travel-tracker-embed:
@@ -73,9 +73,11 @@ services:
     <<: *app
     profiles: ["scale-to-zero"]
     container_name: ${TT_CONTAINER_NAME:-travel-tracker}
-    # Docker's default bridge: the app talks to no other container, and a project network would
-    # need one more subnet from the host's address pools (exhausted on the shared Pi).
-    network_mode: bridge
+    # Its own network, never Docker's default bridge: other containers on that bridge could reach
+    # the container IP directly and send the admin Host header past Cloudflare Access. The explicit
+    # subnet takes nothing from the host's default address pools (exhausted on the shared Pi).
+    networks:
+      - travel-s2z-network
     # Only the socket proxies connect here; cloudflared keeps using ADMIN_PORT/EMBED_PORT.
     ports:
       - "127.0.0.1:${BACKEND_PORT:-13028}:3000"
@@ -95,9 +97,10 @@ services:
     healthcheck:
       disable: true
     stop_grace_period: 15s
-    # Without the preloader one process stays well below this; a full-trip render burst swaps
-    # inside the container's own limit instead of pushing the shared host into swap.
-    mem_limit: ${TT_MEM_LIMIT:-768m}
+    # One process serves admin and public. A full-size admin session peaked at about 1.13 GB RSS
+    # (macOS benchmark, 8 Dec 2026; not yet measured on the Pi with the real-size trip), so the
+    # limit sits above that: it bounds a runaway, it does not size the normal working set.
+    mem_limit: ${TT_MEM_LIMIT:-1536m}
     mem_reservation: 256m
     logging:
       driver: json-file
@@ -116,3 +119,12 @@ volumes:
 networks:
   travel-network:
     driver: bridge
+  travel-s2z-network:
+    driver: bridge
+    driver_opts:
+      # Only the published loopback port is used; containers on this network need not talk.
+      com.docker.network.bridge.enable_icc: "false"
+    ipam:
+      config:
+        # Must not overlap another network on the host (RS1 on 8 Dec 2026: 10.203.89-92.0/24 taken).
+        - subnet: ${TT_NETWORK_SUBNET:-10.203.93.0/28}

@@ -26,13 +26,15 @@ cloudflared ─► 127.0.0.1:EMBED_PORT  travel-tracker-public.socket ─► tra
 - **Proxies** (`*-proxy.service`) run `systemd-socket-proxyd --exit-idle-time=…`. They have
   `BindsTo=`/`After=` on the container unit, so they forward only once the app is ready. Each proxy
   exits after its idle time without connections: 30 min for admin, 10 min for public.
-- **Container unit** (`travel-tracker.service`, `StopWhenUnneeded=yes`) runs `docker start` and then
-  `docker wait`. The unit lives as long as the container. Its `ExecStartPost` readiness gate polls
+- **Container unit** (`travel-tracker.service`, `StopWhenUnneeded=yes`) runs `remote-deploy.sh wake`
+  (`docker start`) and then `docker wait`. The dormant container is a stopped container, so a
+  host-wide `docker container prune` or `docker system prune` deletes it; `wake` then recreates it
+  from the digest in `.deployed-image` before starting it. The unit lives as long as the container. Its `ExecStartPost` readiness gate polls
   `/api/health` for up to `READY_TIMEOUT` seconds (90, below cloudflared's 120 s `connectTimeout`).
   When both proxies have exited, systemd stops the unit and `docker stop -t 15` stops the container.
   If the container crashes, `docker wait` returns and the proxies stop with it. The next connection
   starts both again.
-- **Failed wakes** (container missing, image broken, readiness timeout) reject the waiting
+- **Failed wakes** (image missing, image broken, readiness timeout) reject the waiting
   connections (`FlushPending=yes`), so cloudflared returns a 502. The socket keeps listening. Without
   this, a queued connection re-triggers the start at once, systemd hits the socket trigger limit
   within a second, and the port stays closed until someone resets the socket (seen in the Pi test).
@@ -40,10 +42,13 @@ cloudflared ─► 127.0.0.1:EMBED_PORT  travel-tracker-public.socket ─► tra
 - **Compose** (`docker-compose.prod.yml`, profile `scale-to-zero`): one service, `restart: "no"`,
   so neither Docker nor a reboot starts it outside systemd. It sets no Docker healthcheck (the
   readiness gate replaces it, and a periodic exec kept the process warm), `stop_grace_period: 15s`,
-  `DISABLE_MAP_PREFETCH=true` (no warm-up on every wake), `mem_limit` 768m (`TT_MEM_LIMIT`) and
-  `mem_reservation` 256m, and rotated json-file logs. The service uses Docker's default bridge
-  network. The app talks to no other container, and RS1 has no free address pool for another
-  project network.
+  `DISABLE_MAP_PREFETCH=true` (no warm-up on every wake), `mem_limit` 1536m (`TT_MEM_LIMIT`) and
+  `mem_reservation` 256m, and rotated json-file logs. A full-size admin session peaked at about
+  1.13 GB RSS in the Mac benchmark; the Pi has not been measured with the real-size trip yet, so the
+  limit only bounds a runaway. The service has its own network, `travel-s2z-network`, with an
+  explicit subnet (`TT_NETWORK_SUBNET`, default `10.203.93.0/28`) and inter-container traffic off.
+  An explicit subnet takes nothing from RS1's default address pools, which are exhausted. It must
+  not be Docker's default bridge (see Security).
 - **User units.** The units are systemd `--user` units of the deploy user, in
   `~/.config/systemd/user/`. They run without a login session because lingering is on. The user is
   in the `docker` group, so no step needs sudo. `remote-deploy.sh` renders them from
@@ -58,7 +63,8 @@ cloudflared ─► 127.0.0.1:EMBED_PORT  travel-tracker-public.socket ─► tra
 | `BACKEND_PORT` | 13028 | loopback port of the container behind the proxies |
 | `ADMIN_IDLE_TIME` / `PUBLIC_IDLE_TIME` | `30min` / `10min` | idle time per proxy (systemd time span) |
 | `READY_TIMEOUT` | 90 | seconds the wake waits for `/api/health` |
-| `TT_MEM_LIMIT` | `768m` | container memory limit |
+| `TT_MEM_LIMIT` | `1536m` | container memory limit |
+| `TT_NETWORK_SUBNET` | `10.203.93.0/28` | subnet of the container's own network; must not overlap another network on the host |
 | `UNIT_PREFIX`, `TT_CONTAINER_NAME` | `travel-tracker` | unit and container names (the Pi test used `tt-s2ztest`) |
 
 ## Install / switch production to scale-to-zero
@@ -102,6 +108,14 @@ Also check the public site, and the admin site through Cloudflare Access.
 
 ## Roll back to always-on
 
+Always switch back with the current scripts first. Reverting this change, or deploying a commit
+older than it, while in scale-to-zero copies an older `remote-deploy.sh` that knows nothing about
+the units: the enabled sockets keep holding 3028/3029 (also after a reboot), the old `compose up -d`
+fails with "address already in use" and both sites stay down. So: switch to always-on as below,
+check that 3028/3029 answer from the always-on containers, and only then revert or deploy the older
+commit. If it already happened, run `systemctl --user disable --now travel-tracker-admin.socket
+travel-tracker-public.socket` on the Pi and deploy again.
+
 Set `DEPLOY_MODE=always-on` (or remove the line) and run `./deploy.sh --deploy-only`. `prepare`
 stops the units and removes the scale-to-zero container. `start` uninstalls the units, so the sockets
 no longer hold 3028/3029 and do not come back at boot, and then starts the two always-on containers.
@@ -125,8 +139,11 @@ admin in both setups:
 - Cloudflare routes by hostname. Only `tt-admin…` requests reach cloudflared's 3028 rule, and they
   pass Cloudflare Access first. The tunnel keeps the original Host (no `httpHostHeader` override), so
   a public visitor cannot reach the app with the admin Host.
-- Every port binds to 127.0.0.1 only. Other containers on bridge networks cannot reach them, and
-  local processes could already send any Host header to 3028 directly.
+- Every port binds to 127.0.0.1 only, so other containers cannot reach the published ports. Local
+  processes could already send any Host header to 3028 directly.
+- The container sits on its own network (`travel-s2z-network`, ICC off), not on Docker's default
+  bridge. On the default bridge any co-tenant container could connect to the container IP on port
+  3000 and get admin by sending the admin Host header, without Cloudflare Access.
 
 Possible hardening later (needs app code): accept admin only when Cloudflare Access's
 `Cf-Access-Jwt-Assertion` validates, or give the admin socket its own backend port that the app
@@ -160,7 +177,7 @@ Setup:
 | Scale-down | Container stopped 60.4–60.5 s after the last request (idle 60 s plus `docker stop` under 1 s) in all 3 cycles. Units ended `inactive`, sockets stayed `active`. |
 | Repeated cycles | Two runs of 3 wake/sleep cycles, each after a deploy smoke wake. The second run used the fixed units and logged no failures. |
 | Crash while awake (`docker kill`) | The unit and proxy stopped, the socket stayed. The next request woke a fresh container: 200 after 1.35 s. |
-| Container missing | Each request was reset quickly (cloudflared would answer 502). The socket kept listening; after 5 failures a minute the start limit makes further failures instant. Recovers after `restart`. |
+| Container missing | Each request was reset quickly (cloudflared would answer 502). The socket kept listening; after 5 failures a minute the start limit makes further failures instant. Recovers after `restart`. (Since then `wake` recreates a missing container; not yet re-tested on the Pi.) |
 | `remote-deploy.sh stop` / `restart` / `status` | `stop` closed the ports and removed the container; `restart` recreated the container and re-armed the sockets. |
 
 Unit fixes found by the test (already in the templates):
@@ -170,11 +187,14 @@ Unit fixes found by the test (already in the templates):
 2. A failed wake put the socket into `trigger-limit-hit` within a second, and it stopped listening
    for good. `FlushPending=yes` fixes it.
 3. Creating a new Compose network failed: `all predefined address pools have been fully
-   subnetted`. The scale-to-zero service now uses Docker's default bridge network.
+   subnetted`. The test then used Docker's default bridge network; review found that lets co-tenant
+   containers reach the app directly, so the service now has its own network with an explicit
+   subnet (not yet re-tested on the Pi).
 4. `docker stop --time` is deprecated in Docker 29; the unit uses `-t`.
 
 Not covered by the test: cloudflared in front (it keeps idle keep-alive connections to the origin
 for about 90 s, which only delays the scale-down), and the real 22 MB trip. Its cold `/embed` render
-took 5–8 s in the audit before the slim map payload work. The 768m limit then bounds a full-trip
-parse peak (about 0.7 GB); memory above the limit swaps inside the container instead of on the
-host.
+took 5–8 s in the audit before the slim map payload work. A full-size admin session peaked at about
+1.13 GB RSS in the Mac benchmark (`results/final-compare.md`); measure `memory.peak` and
+`memory.swap.current` on the Pi with a real-size fixture (admin editor with autosaves plus a
+concurrent public embed) before tightening `TT_MEM_LIMIT`.

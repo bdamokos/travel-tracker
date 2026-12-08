@@ -25,6 +25,7 @@
 #   remote-deploy.sh status                      show the mode, units and containers
 #   remote-deploy.sh install-units               (re)install the scale-to-zero systemd user units
 #   remote-deploy.sh uninstall-units             stop, disable and remove them
+#   remote-deploy.sh wake                        (the container unit) start the container, recreating it if missing
 #
 # DEPLOY_MODE in .env picks the lifecycle (see SCALE-TO-ZERO.md):
 #   always-on (default)  the admin and embed containers run permanently on ADMIN_PORT/EMBED_PORT
@@ -108,6 +109,7 @@ render_unit() {
         -e "s|@BACKEND_PORT@|$BACKEND_PORT|g" \
         -e "s|@DEPLOY_PATH@|$PWD|g" \
         -e "s|@DOCKER@|$DOCKER_BIN|g" \
+        -e "s|@DOCKER_DIR@|$(dirname "$DOCKER_BIN")|g" \
         -e "s|@SOCKET_PROXYD@|$SOCKET_PROXYD|g" \
         -e "s|@READY_TIMEOUT@|$READY_TIMEOUT|g" \
         -e "s|@START_TIMEOUT@|$((READY_TIMEOUT + 30))|g" \
@@ -353,8 +355,23 @@ case "${1:-}" in
         refuse_during_deploy
         uninstall_units
         ;;
+    wake)
+        # ExecStartPre of the container unit. The dormant container is a stopped container, which
+        # `docker container prune` / `docker system prune` delete; recreate it from the recorded
+        # digest instead of failing every wake until someone redeploys.
+        if docker container inspect "$TT_CONTAINER_NAME" >/dev/null 2>&1; then
+            exec docker start "$TT_CONTAINER_NAME"
+        fi
+        [ "$DEPLOY_MODE" = scale-to-zero ] || fail "DEPLOY_MODE is $DEPLOY_MODE; the scale-to-zero container is not deployed."
+        refuse_during_deploy
+        target=$(recorded_image .deployed-image)
+        [ -n "$target" ] || fail "Container $TT_CONTAINER_NAME is missing and no image is recorded in .deployed-image."
+        echo "⚠️  Container $TT_CONTAINER_NAME is missing (pruned?); recreating it on $target..." >&2
+        TRAVEL_TRACKER_IMAGE=$target compose up --no-start
+        exec docker start "$TT_CONTAINER_NAME"
+        ;;
     *)
-        echo "Usage: $0 prepare latest|rollback RUN | start RUN | release RUN | stop | restart | data-path | logs | status | install-units | uninstall-units" >&2
+        echo "Usage: $0 prepare latest|rollback RUN | start RUN | release RUN | stop | restart | data-path | logs | status | install-units | uninstall-units | wake" >&2
         exit 2
         ;;
 esac

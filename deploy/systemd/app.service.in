@@ -10,8 +10,10 @@ StartLimitBurst=5
 
 [Service]
 Type=exec
-# deploy (remote-deploy.sh) creates the container with `docker compose up --no-start`.
-ExecStartPre=@DOCKER@ start @CONTAINER@
+# deploy (remote-deploy.sh) creates the container with `docker compose up --no-start`. `wake` starts it
+# and recreates it from .deployed-image first if a host-wide `docker container prune` removed it.
+Environment=PATH=@DOCKER_DIR@:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/bin/bash @DEPLOY_PATH@/remote-deploy.sh wake
 # The unit lives as long as the container: a crash ends `docker wait`, which stops the proxies, and
 # the next connection starts everything again.
 ExecStart=@DOCKER@ wait @CONTAINER@
