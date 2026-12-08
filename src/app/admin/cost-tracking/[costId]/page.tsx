@@ -15,6 +15,7 @@ import {
   syncOfflineDeltaQueue
 } from '@/app/lib/offlineDeltaSync';
 import { getCachedCostTracker, setCachedCostTracker } from '@/app/lib/costTrackerCache';
+import { usePublishUnsavedEdits } from '@/app/lib/unsavedEdits';
 
 function migrateCostData(costData: CostTrackingData): CostTrackingData {
   return {
@@ -44,6 +45,7 @@ export default function CostTrackingPage() {
   const [existingTrips, setExistingTrips] = useState<ExistingTrip[]>([]);
   const [autoSaving, setAutoSaving] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  usePublishUnsavedEdits(hasUnsavedChanges || autoSaving);
   // Migrate and snapshot the cached tracker once, not on every render.
   const [migratedCachedCostData] = useState<CostTrackingData | null>(() => {
     const cached = !isNewCostTracker && costId ? getCachedCostTracker(costId) : null;

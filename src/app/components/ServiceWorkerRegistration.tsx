@@ -10,6 +10,8 @@ import {
   type ServiceWorkerOfflineReadyDetail
 } from '@/app/lib/serviceWorkerEvents';
 import { buildWarmupTargets } from '@/app/lib/serviceWorkerWarmup';
+import { reloadPage } from '@/app/lib/pageReload';
+import { hasUnsavedEdits, whenNoUnsavedEdits } from '@/app/lib/unsavedEdits';
 
 const SERVICE_WORKER_PATH = '/sw.js';
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -26,10 +28,6 @@ const SERVICE_WORKER_CACHE_VERSION_PATTERN = /const\s+CACHE_VERSION\s*=\s*['"]([
 type WarmUrlResult = 'warmed' | 'retryable-failure' | 'skipped';
 
 type GenericRecord = Record<string, unknown>;
-
-type DirtyWindow = Window & {
-  __TRAVEL_TRACKER_IS_DIRTY__?: boolean;
-};
 
 const isRecord = (value: unknown): value is GenericRecord => {
   return typeof value === 'object' && value !== null;
@@ -288,10 +286,6 @@ const resetLegacyServiceWorkerState = async (cacheVersion: string): Promise<bool
   return true;
 };
 
-const isDocumentDirty = (): boolean => {
-  return Boolean((window as DirtyWindow).__TRAVEL_TRACKER_IS_DIRTY__);
-};
-
 const notifyUpdateAvailable = (): void => {
   window.dispatchEvent(new CustomEvent(SERVICE_WORKER_UPDATE_AVAILABLE_EVENT));
 };
@@ -385,6 +379,7 @@ export default function ServiceWorkerRegistration(): null {
     let shouldReloadForControllerChange = false;
     let isUnmounted = false;
     let lastUpdateCheckAt = 0;
+    let cancelDeferredReload: (() => void) | null = null;
 
     // Update checks and warmup pause while the tab is hidden, so an open admin tab does not keep
     // waking the server; they resume when the tab becomes visible again.
@@ -423,7 +418,7 @@ export default function ServiceWorkerRegistration(): null {
         return;
       }
 
-      if (isDocumentDirty()) {
+      if (hasUnsavedEdits()) {
         notifyUpdateAvailable();
         return;
       }
@@ -504,12 +499,12 @@ export default function ServiceWorkerRegistration(): null {
       shouldReloadForControllerChange = false;
       hasRefreshedForNewWorker = true;
 
-      if (isDocumentDirty()) {
+      if (hasUnsavedEdits()) {
         notifyUpdateAvailable();
         return;
       }
 
-      window.location.reload();
+      reloadPage();
     };
 
     const onOnline = (): void => {
@@ -633,7 +628,13 @@ export default function ServiceWorkerRegistration(): null {
           }
 
           if (didResetLegacyState) {
-            window.location.reload();
+            // The reload drops a page served by the old worker. Editors autosave a couple of seconds
+            // after a change, so wait until none holds unsaved edits; the reload registers the worker.
+            cancelDeferredReload = whenNoUnsavedEdits(() => {
+              if (!isUnmounted) {
+                reloadPage();
+              }
+            });
             return;
           }
         } catch (error) {
@@ -676,6 +677,7 @@ export default function ServiceWorkerRegistration(): null {
       window.removeEventListener(SERVICE_WORKER_APPLY_UPDATE_EVENT, onApplyUpdate);
       window.clearInterval(updateInterval);
       cancelScheduledInitialization();
+      cancelDeferredReload?.();
       isUnmounted = true;
     };
   }, []);
