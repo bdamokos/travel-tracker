@@ -1,7 +1,8 @@
 'use client';
 
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Location, Accommodation } from '@/app/types';
+import { loadTravelItems } from '@/app/lib/travelItemsCache';
+import type { TravelItemsSummaryRoute } from '@/app/lib/travelItemsSummary';
 import { ExpenseTravelLookup, TravelLinkInfo } from '@/app/lib/expenseTravelLookup';
 import { useExpenseLinks } from '@/app/hooks/useExpenseLinks';
 import AriaSelect from '@/app/admin/components/AriaSelect';
@@ -21,20 +22,6 @@ interface TravelItem {
   parentRouteId?: string; // For route segments (subRoutes)
   parentRouteName?: string; // For displaying hierarchy
 }
-
-type TravelItemRouteSegment = {
-  id: string;
-  from: string;
-  to: string;
-  date?: Date | string | null;
-  departureTime?: string | null;
-  transportType?: string | null;
-  type?: string | null;
-};
-
-type TravelItemRoute = TravelItemRouteSegment & {
-  subRoutes?: TravelItemRouteSegment[];
-};
 
 const normalizeDateString = (dateValue?: string | Date | null) => {
   if (!dateValue) {
@@ -196,10 +183,8 @@ export default function TravelItemSelector({
   // Load available travel items from current trip only
   useEffect(() => {
     let isCurrent = true;
-    const controller = new AbortController();
-    let timeoutId: number | null = null;
 
-    async function loadTravelItems() {
+    async function loadItemsForTrip() {
       if (isCurrent) {
         setLoading(true);
         setLoadError(null);
@@ -213,29 +198,20 @@ export default function TravelItemSelector({
         return;
       }
 
-      timeoutId = window.setTimeout(() => controller.abort(), 10000);
-
       try {
-        const response = await fetch(`/api/travel-data?id=${tripId}`, { signal: controller.signal });
-        if (!response.ok) {
-          const errorBody = await response.text().catch(() => '');
-          console.error('Failed to load travel items response', {
-            tripId,
-            status: response.status,
-            errorBody
-          });
-          throw new Error('Unable to load travel items. Please try again later.');
+        // One shared, geometry-free request per trip, whatever the number of selectors on the page.
+        const tripData = await loadTravelItems(tripId);
+        if (!isCurrent) {
+          return;
         }
 
-        const tripData = await response.json();
-        
         const allItems: TravelItem[] = [];
 
         const sideTripMap = buildSideTripMap(tripData.locations || []);
 
         // Add locations
         if (tripData.locations) {
-          tripData.locations.forEach((location: Location) => {
+          tripData.locations.forEach((location) => {
             const baseLocation = sideTripMap.get(location.id);
             allItems.push({
               id: location.id,
@@ -251,7 +227,7 @@ export default function TravelItemSelector({
         
         // Add routes and their sub-routes
         if (tripData.routes) {
-          tripData.routes.forEach((route: TravelItemRoute) => {
+          tripData.routes.forEach((route: TravelItemsSummaryRoute) => {
             const routeDate = resolveTravelItemDate(route);
             const routeTransportType = resolveTravelItemTransportType(route);
             const routeName = `${route.from} → ${route.to}`;
@@ -289,7 +265,7 @@ export default function TravelItemSelector({
         
         // Add accommodations from unified trip data
         if (tripData.accommodations) {
-          tripData.accommodations.forEach((accommodation: Accommodation) => {
+          tripData.accommodations.forEach((accommodation) => {
             // Find the location for this accommodation
             const location = allItems.find(item => item.type === 'location' && item.id === accommodation.locationId);
             allItems.push({
@@ -337,23 +313,16 @@ export default function TravelItemSelector({
           setLoadError('Unable to load travel items. Please try again later.');
         }
       } finally {
-        if (timeoutId !== null) {
-          window.clearTimeout(timeoutId);
-        }
         if (isCurrent) {
           setLoading(false);
         }
       }
     }
-    
-    loadTravelItems();
+
+    void loadItemsForTrip();
 
     return () => {
       isCurrent = false;
-      controller.abort();
-      if (timeoutId !== null) {
-        window.clearTimeout(timeoutId);
-      }
     };
   }, [hasInitialValue, tripId, reloadToken]);
 

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import TravelItemSelector from '@/app/admin/components/TravelItemSelector';
+import { invalidateTravelItems } from '@/app/lib/travelItemsCache';
 import { useExpenseLinks } from '@/app/hooks/useExpenseLinks';
 
 jest.mock('@/app/hooks/useExpenseLinks', () => ({
@@ -17,6 +18,7 @@ describe('TravelItemSelector', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    invalidateTravelItems();
 
     mockFetch.mockResolvedValue({
       ok: true,
@@ -68,7 +70,7 @@ describe('TravelItemSelector', () => {
     });
 
     expect(mockFetch).toHaveBeenCalledWith(
-      '/api/travel-data?id=test-trip-id',
+      '/api/travel-data/test-trip-id/items',
       expect.objectContaining({ signal: expect.anything() })
     );
     expect(mockFetch).not.toHaveBeenCalledWith(
@@ -123,7 +125,7 @@ describe('TravelItemSelector', () => {
 
     await waitFor(() => {
       expect(mockFetch).toHaveBeenCalledWith(
-        '/api/travel-data?id=test-trip-id',
+        '/api/travel-data/test-trip-id/items',
         expect.objectContaining({ signal: expect.anything() })
       );
     });
@@ -141,7 +143,7 @@ describe('TravelItemSelector', () => {
 
     await waitFor(() => {
       expect(mockFetch).toHaveBeenCalledWith(
-        '/api/travel-data?id=test-trip-id',
+        '/api/travel-data/test-trip-id/items',
         expect.objectContaining({ signal: expect.anything() })
       );
     });
@@ -162,7 +164,7 @@ describe('TravelItemSelector', () => {
 
     await waitFor(() => {
       expect(mockFetch).toHaveBeenCalledWith(
-        '/api/travel-data?id=test-trip-id',
+        '/api/travel-data/test-trip-id/items',
         expect.objectContaining({ signal: expect.anything() })
       );
     });
@@ -211,7 +213,7 @@ describe('TravelItemSelector', () => {
 
     await waitFor(() => {
       expect(mockFetch).toHaveBeenCalledWith(
-        '/api/travel-data?id=first-trip-id',
+        '/api/travel-data/first-trip-id/items',
         expect.objectContaining({ signal: expect.anything() })
       );
     });
@@ -236,5 +238,21 @@ describe('TravelItemSelector', () => {
     await waitFor(() => {
       expect(screen.queryByText('Paris - 2024-01-02')).not.toBeInTheDocument();
     });
+  });
+  it('shares one geometry-free items request between selectors on the same trip', async () => {
+    render(
+      <>
+        <TravelItemSelector expenseId="expense-1" tripId="test-trip-id" onReferenceChange={mockOnReferenceChange} />
+        <TravelItemSelector expenseId="expense-2" tripId="test-trip-id" onReferenceChange={mockOnReferenceChange} />
+        <TravelItemSelector expenseId="expense-3" tripId="test-trip-id" onReferenceChange={mockOnReferenceChange} />
+      </>
+    );
+
+    await waitFor(() => {
+      expect(mockFetch).toHaveBeenCalledWith('/api/travel-data/test-trip-id/items', expect.anything());
+    });
+    const itemRequests = mockFetch.mock.calls.filter(([url]) => String(url).endsWith('/items'));
+    expect(itemRequests).toHaveLength(1);
+    expect(mockFetch).not.toHaveBeenCalledWith(expect.stringContaining('/api/travel-data?id='), expect.anything());
   });
 });

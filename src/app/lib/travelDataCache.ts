@@ -1,6 +1,7 @@
 'use client';
 
 import { TravelData } from '@/app/types';
+import { invalidateTravelItems } from '@/app/lib/travelItemsCache';
 
 const STORAGE_KEY_PREFIX = 'travel-tracker-trip-cache:';
 
@@ -31,12 +32,15 @@ export function setCachedTravelData(travelData: TravelData): void {
   }
 
   memoryCache.set(travelData.id, travelData);
+  // Picker summaries of this trip may now be stale.
+  invalidateTravelItems(travelData.id);
   clearPersistedTravelData(travelData.id);
 }
 
 export function clearCachedTravelData(id: string): void {
   memoryCache.delete(id);
   inFlightRequests.delete(id);
+  invalidateTravelItems(id);
   clearPersistedTravelData(id);
 }
 
