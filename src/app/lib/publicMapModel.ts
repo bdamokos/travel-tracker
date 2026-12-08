@@ -15,7 +15,7 @@ import type {
  * Slim, allow-listed view model for the map pages (/map/[id], /embed/[id]) and EmbeddableMap.
  *
  * It is built from data that has already been privacy-filtered and normalized
- * (`loadMapTravelDataForServer`), and copies only the fields the map client, the location list
+ * (`loadMapTravelData`), and copies only the fields the map client, the location list
  * and TripUpdates read. Route geometry is reduced to leaf segments, simplified with
  * Douglas-Peucker, rounded to 5 decimals and shipped as encoded polylines: a coarse overview
  * inline in the page, finer levels from /api/map/<id>/geometry when the user zooms in.

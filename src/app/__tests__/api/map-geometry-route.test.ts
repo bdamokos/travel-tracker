@@ -10,7 +10,7 @@ import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/map/[tripId]/geometry/route';
 import { getDataDir } from '@/app/lib/dataDirectory';
 import { getUnifiedTripFilePath } from '@/app/lib/dataFilePaths';
-import { loadMapTravelDataForServer } from '@/app/lib/mapShadowData';
+import { loadMapTravelData } from '@/app/lib/mapShadowData';
 import { getMapPageData, RETIRED_GRACE_MS } from '@/app/lib/publicMapModelStore';
 import { buildMapArtifacts, type MapGeometryPayload } from '@/app/lib/publicMapModel';
 import type { MapTravelData } from '@/app/types';
@@ -22,10 +22,10 @@ jest.mock('@/app/lib/server-domains', () => ({
 
 jest.mock('@/app/lib/mapShadowData', () => ({
   __esModule: true,
-  loadMapTravelDataForServer: jest.fn(),
+  loadMapTravelData: jest.fn(),
 }));
 
-const mockLoad = loadMapTravelDataForServer as jest.MockedFunction<typeof loadMapTravelDataForServer>;
+const mockLoad = loadMapTravelData as jest.MockedFunction<typeof loadMapTravelData>;
 
 const TRIP_ID = 'geotrip';
 

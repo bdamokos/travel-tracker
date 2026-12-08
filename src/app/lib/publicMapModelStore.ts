@@ -3,7 +3,7 @@ import { join } from 'path';
 import { getBuildIdentity } from '@/app/lib/buildIdentity';
 import { getDataDir } from '@/app/lib/dataDirectory';
 import { getUnifiedTripFilePath } from '@/app/lib/dataFilePaths';
-import { loadMapTravelDataForServer } from '@/app/lib/mapShadowData';
+import { loadMapTravelData } from '@/app/lib/mapShadowData';
 import {
   buildMapArtifacts,
   DETAIL_LEVEL_SPECS,
@@ -232,10 +232,11 @@ async function buildAndStore(tripId: string, variant: MapViewVariant, expectedKe
   // `key` was taken before loading. Store only when the sources still have that key afterwards: a
   // save that lands during the load would otherwise file pre-save content under the post-save key
   // and serve it (including data the owner has since made private) until the next save. Loading
-  // itself can rewrite the file (schema migration, self-healing); one retry covers that.
+  // itself can rewrite the file (schema migration, self-healing); one retry covers that. Every
+  // attempt reads the files afresh: a request-memoised copy could predate the key it is filed under.
   let key = expectedKey;
   for (let attempt = 0; ; attempt++) {
-    const travelData = await loadMapTravelDataForServer(tripId, variant === 'admin');
+    const travelData = await loadMapTravelData(tripId, variant === 'admin');
     if (!travelData) return null;
     const keyAfterLoad = await getSourceKey(tripId, variant);
     const { page, geometry } = buildMapArtifacts(travelData, variant);
