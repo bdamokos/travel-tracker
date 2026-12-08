@@ -39,6 +39,7 @@ const PUBLIC_HANDLERS: Record<string, string> = {
   'GET /api/travel-data/list': 'Public trip picker; summary uses publicAccommodationCount only.',
   'GET /api/travel-data/[tripId]/updates/rss': 'Public RSS feed; filterUpdatesForPublic hides updates tied to private places.',
   'GET /api/wikipedia/[locationName]': 'Public popups read cached Wikipedia extracts by location name.',
+  'GET /api/map/[tripId]/geometry': 'Map route geometry; serves the public map model unless the host is the admin host.',
 };
 
 const ROUTE_ROOT = join(process.cwd(), 'src', 'app');

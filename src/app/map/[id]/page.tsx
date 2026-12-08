@@ -6,25 +6,30 @@ import { formatDateRange, formatUtcDate } from '@/app/lib/dateUtils';
 import InstagramIcon from '@/app/components/icons/InstagramIcon';
 import TikTokIcon from '@/app/components/icons/TikTokIcon';
 import TripUpdates from '@/app/components/TripUpdates';
-import { filterUpdatesForPublic } from '@/app/lib/updateFilters';
 import { SHADOW_LOCATION_PREFIX } from '@/app/lib/shadowConstants';
 import { isAdminHost } from '@/app/lib/server-domains';
-import { loadMapTravelDataForServer } from '@/app/lib/mapShadowData';
 import { isSafePublicHttpUrl } from '@/app/lib/publicUrlValidation';
+import type { MapViewVariant } from '@/app/lib/publicMapModel';
+import { loadMapPageData } from './mapPageData';
+
+async function getRequestVariant(): Promise<MapViewVariant> {
+  const headersList = await headers();
+  return isAdminHost(headersList.get('host')) ? 'admin' : 'public';
+}
 
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
   const { id } = await params;
-  const travelData = await loadMapTravelDataForServer(id, false);
+  const pageData = await loadMapPageData(id, await getRequestVariant());
   
-  if (!travelData) {
+  if (!pageData) {
     return {
       title: 'Travel Map Not Found',
     };
   }
   
   return {
-    title: `${travelData.title} - Travel Map`,
-    description: travelData.description || `Travel map from ${travelData.startDate} to ${travelData.endDate}`,
+    title: `${pageData.map.title} - Travel Map`,
+    description: pageData.description || `Travel map from ${pageData.startDate} to ${pageData.endDate}`,
     alternates: {
       types: {
         'application/rss+xml': `/api/travel-data/${encodeURIComponent(id)}/updates/rss`
@@ -48,20 +53,19 @@ export default async function MapPage({
     ? debugParam.some(value => value !== '0' && value.toLowerCase() !== 'false')
     : typeof debugParam === 'string' && debugParam !== '0' && debugParam.toLowerCase() !== 'false';
   
-  // Check if this is admin mode based on domain
-  const headersList = await headers();
-  const host = headersList.get('host');
-  const isAdmin = isAdminHost(host);
-  
-  const travelData = await loadMapTravelDataForServer(id, isAdmin);
-  
-  if (!travelData) {
+  // Admin vs public is decided by the request host; the admin model includes planning data.
+  const variant = await getRequestVariant();
+  const isAdmin = variant === 'admin';
+
+  const pageData = await loadMapPageData(id, variant);
+
+  if (!pageData) {
     notFound();
   }
 
-  const updates = isAdmin
-    ? travelData.publicUpdates
-    : filterUpdatesForPublic(travelData.publicUpdates, travelData.locations, travelData.routes);
+  const mapModel = pageData.map;
+  const sortedLocations = [...mapModel.locations]
+    .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
   
   return (
     <div className="min-h-screen bg-white dark:bg-gray-900">
@@ -93,18 +97,18 @@ export default async function MapPage({
           <div className="flex items-start justify-between">
             <div>
               <h1 className="text-3xl font-bold text-gray-800 dark:text-white mb-2">
-                {travelData.title}
+                {mapModel.title}
                 {isAdmin && <span className="ml-2 text-sm text-blue-600 dark:text-blue-400">{SHADOW_LOCATION_PREFIX} Planning Mode</span>}
               </h1>
-              {travelData.description && (
-                <p className="text-gray-600 dark:text-gray-300 mb-2">{travelData.description}</p>
+              {pageData.description && (
+                <p className="text-gray-600 dark:text-gray-300 mb-2">{pageData.description}</p>
               )}
               <p className="text-sm text-gray-500 dark:text-gray-400">
-                {formatUtcDate(travelData.startDate)} - {formatUtcDate(travelData.endDate)}
+                {formatUtcDate(pageData.startDate)} - {formatUtcDate(pageData.endDate)}
               </p>
             </div>
             <a 
-              href={`/calendars/${travelData.id}`}
+              href={`/calendars/${mapModel.id}`}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center px-4 py-2 border border-purple-300 rounded-md shadow-sm bg-white text-sm font-medium text-purple-700 hover:bg-purple-50 dark:bg-gray-700 dark:border-purple-600 dark:text-purple-300 dark:hover:bg-gray-600"
@@ -115,26 +119,24 @@ export default async function MapPage({
         </header>
 
         <TripUpdates
-          updates={updates}
+          updates={pageData.updates}
           className="mb-6"
-          locations={travelData.locations}
-          routes={travelData.routes}
+          locations={pageData.locationTimings}
+          routes={pageData.routeTimings}
         />
 
         <div className="bg-white dark:bg-gray-800 rounded-lg shadow-lg overflow-hidden">
           <div style={{ height: '600px' }}>
-            <EmbeddableMap travelData={travelData} debug={isDebugMode} />
+            <EmbeddableMap model={mapModel} debug={isDebugMode} />
           </div>
         </div>
         
         {/* Location List */}
-        {travelData.locations.length > 0 && (
+        {sortedLocations.length > 0 && (
           <div className="mt-6 bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6">
             <h2 className="text-xl font-semibold mb-4 text-gray-900 dark:text-white">Locations Visited</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {travelData.locations
-                .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
-                .map((location, index) => (
+              {sortedLocations.map((location, index) => (
                 <div key={index} className="border border-gray-200 dark:border-gray-700 rounded-lg p-4">
                   <h3 className="font-medium text-gray-800 dark:text-white">{location.name}</h3>
                   <p className="text-sm text-gray-500 dark:text-gray-400 mb-2">
