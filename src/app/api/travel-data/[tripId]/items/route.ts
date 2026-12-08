@@ -1,10 +1,11 @@
-import { createHash } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { loadUnifiedTripData } from '@/app/lib/unifiedDataService';
 import { requireAdminDomain } from '@/app/lib/adminRouteGuard';
 import { buildTravelItemsSummary } from '@/app/lib/travelItemsSummary';
+import { buildTripEtag, ifNoneMatchSatisfied, statTripFile } from '@/app/lib/tripIndex';
 
 const PRIVATE_NO_STORE = 'private, no-store';
+const TRAVEL_ITEMS_ETAG_VERSION = 'travel-items-v1';
 
 /**
  * Lightweight list of a trip's locations, routes and accommodations for admin
@@ -28,6 +29,14 @@ export async function GET(
       );
     }
 
+    // The summary depends only on the trip file, so its stat is the validator: an unchanged trip
+    // answers 304 before the file is read or parsed.
+    const version = await statTripFile(tripId);
+    const etag = version ? buildTripEtag(version, TRAVEL_ITEMS_ETAG_VERSION) : null;
+    if (etag && ifNoneMatchSatisfied(request.headers.get('if-none-match'), etag)) {
+      return new NextResponse(null, { status: 304, headers: { 'Cache-Control': PRIVATE_NO_STORE, ETag: etag } });
+    }
+
     const unifiedData = await loadUnifiedTripData(tripId);
     if (!unifiedData) {
       return NextResponse.json(
@@ -45,13 +54,8 @@ export async function GET(
         accommodations: unifiedData.accommodations
       })
     );
-    const etag = `"${createHash('sha1').update(body).digest('base64url')}"`;
-    const headers = { 'Cache-Control': PRIVATE_NO_STORE, ETag: etag };
-
-    const ifNoneMatch = request.headers.get('if-none-match');
-    if (ifNoneMatch && ifNoneMatch.split(',').some((candidate) => candidate.trim() === etag)) {
-      return new NextResponse(null, { status: 304, headers });
-    }
+    const headers: Record<string, string> = { 'Cache-Control': PRIVATE_NO_STORE };
+    if (etag) headers.ETag = etag;
 
     return new NextResponse(body, {
       status: 200,

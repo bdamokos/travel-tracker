@@ -2,8 +2,10 @@
  * @jest-environment node
  */
 
+import { rm, writeFile } from 'fs/promises';
 import { NextRequest } from 'next/server';
 
+import { getUnifiedTripFilePath } from '@/app/lib/dataFilePaths';
 import { GET } from '@/app/api/travel-data/[tripId]/items/route';
 import { loadUnifiedTripData } from '@/app/lib/unifiedDataService';
 
@@ -83,13 +85,22 @@ const request = (headers: Record<string, string> = {}) =>
     headers: { host: 'admin.example.test', ...headers }
   });
 
-const params = { params: Promise.resolve({ tripId: 'trip-1' }) };
+const TRIP_ID = 'itemstrip1';
+const params = { params: Promise.resolve({ tripId: TRIP_ID }) };
+
+// The ETag comes from the trip file's stat; the parsed content comes from the mocked loader.
+const writeTripFile = (content: string): Promise<void> => writeFile(getUnifiedTripFilePath(TRIP_ID), content);
 
 describe('GET /api/travel-data/[tripId]/items', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     jest.clearAllMocks();
     mockIsAdminDomain.mockResolvedValue(true);
     mockLoadUnifiedTripData.mockResolvedValue(trip as never);
+    await writeTripFile('{"version":1}');
+  });
+
+  afterAll(async () => {
+    await rm(getUnifiedTripFilePath(TRIP_ID), { force: true });
   });
 
   it('refuses public hosts without loading the trip', async () => {
@@ -140,21 +151,34 @@ describe('GET /api/travel-data/[tripId]/items', () => {
     expect(text).not.toContain('private-handle');
   });
 
-  it('answers 304 when the ETag matches', async () => {
+  it('answers 304 from the file stat, without parsing the trip', async () => {
     const first = await GET(request(), params);
     const etag = first.headers.get('etag') as string;
+    expect(mockLoadUnifiedTripData).toHaveBeenCalledTimes(1);
 
     const second = await GET(request({ 'if-none-match': etag }), params);
     expect(second.status).toBe(304);
     expect(second.headers.get('etag')).toBe(etag);
     expect(second.headers.get('cache-control')).toBe('private, no-store');
     expect(await second.text()).toBe('');
+    expect(mockLoadUnifiedTripData).toHaveBeenCalledTimes(1);
 
     const stale = await GET(request({ 'if-none-match': '"other"' }), params);
     expect(stale.status).toBe(200);
   });
 
+  it('changes the ETag when the trip file is saved', async () => {
+    const first = await GET(request(), params);
+    const etag = first.headers.get('etag') as string;
+
+    await writeTripFile('{"version":2,"changed":true}');
+    const afterSave = await GET(request({ 'if-none-match': etag }), params);
+    expect(afterSave.status).toBe(200);
+    expect(afterSave.headers.get('etag')).not.toBe(etag);
+  });
+
   it('answers 404 for a missing trip', async () => {
+    await rm(getUnifiedTripFilePath(TRIP_ID), { force: true });
     mockLoadUnifiedTripData.mockResolvedValue(null);
     const response = await GET(request(), params);
     expect(response.status).toBe(404);
