@@ -44,11 +44,18 @@ export default function CostTrackingPage() {
   const [existingTrips, setExistingTrips] = useState<ExistingTrip[]>([]);
   const [autoSaving, setAutoSaving] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
-  const cachedCostData = !isNewCostTracker && costId ? getCachedCostTracker(costId) : null;
-  
+  // Migrate and snapshot the cached tracker once, not on every render.
+  const [migratedCachedCostData] = useState<CostTrackingData | null>(() => {
+    const cached = !isNewCostTracker && costId ? getCachedCostTracker(costId) : null;
+    return cached ? migrateCostData(cached) : null;
+  });
+  const [initialLastSavedSnapshot] = useState<CostTrackingData | null>(() =>
+    migratedCachedCostData ? snapshotCostData(migratedCachedCostData) : null
+  );
+
   const [costData, setCostData] = useState<CostTrackingData>(() => (
-    cachedCostData
-      ? migrateCostData(cachedCostData)
+    migratedCachedCostData
+      ? migratedCachedCostData
       : {
           id: '',
           tripId: '',
@@ -66,9 +73,7 @@ export default function CostTrackingPage() {
   ));
 
   const [selectedTrip, setSelectedTrip] = useState<ExistingTrip | null>(null);
-  const lastSavedCostDataRef = useRef<CostTrackingData | null>(
-    cachedCostData ? snapshotCostData(migrateCostData(cachedCostData)) : null
-  );
+  const lastSavedCostDataRef = useRef<CostTrackingData | null>(initialLastSavedSnapshot);
   const currentCostDataRef = useRef<CostTrackingData>(costData);
 
   // Check admin access
