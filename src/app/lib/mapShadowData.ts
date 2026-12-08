@@ -2,8 +2,7 @@ import { formatLocalDateInput, parseDateAsLocalDay } from '@/app/lib/localDateUt
 import { filterTravelDataForServer } from '@/app/lib/serverPrivacyUtils';
 import { SHADOW_LOCATION_PREFIX } from '@/app/lib/shadowConstants';
 import { normalizeMapTravelData, toMapRouteSegment } from '@/app/lib/mapRouteTransform';
-import { cache } from 'react';
-import { loadUnifiedTripDataForRender } from '@/app/lib/unifiedDataService';
+import { loadUnifiedTripData } from '@/app/lib/unifiedDataService';
 import { loadShadowTrip } from '@/app/lib/shadowTripStorage';
 import type { UnifiedTripData } from '@/app/lib/dataMigration';
 import type { JourneyPeriod, Location, MapTravelData, ShadowTrip, Transportation } from '@/app/types';
@@ -188,14 +187,13 @@ export function buildAdminMapTravelData(
 }
 
 /**
- * Map view data for a server render, memoized per request (React cache) on top of a per-request
- * trip load, so generateMetadata and the page (public and admin variants) parse the trip once.
+ * Map view data read from disk on every call, deliberately without request memoisation (React
+ * cache): the map model store stats the trip before and after this read and files the result under
+ * that key, so a copy loaded earlier in the request (before a save) must never come back here. The
+ * finished page is memoised per request by `loadMapPageData`, and builds happen only on a miss.
  */
-export const loadMapTravelDataForServer = cache(async function loadMapTravelDataForServer(
-  tripId: string,
-  isAdmin: boolean
-): Promise<MapTravelData | null> {
-  const unifiedData = await loadUnifiedTripDataForRender(tripId);
+export async function loadMapTravelData(tripId: string, isAdmin: boolean): Promise<MapTravelData | null> {
+  const unifiedData = await loadUnifiedTripData(tripId);
   if (!unifiedData) {
     return null;
   }
@@ -206,4 +204,4 @@ export const loadMapTravelDataForServer = cache(async function loadMapTravelData
 
   const shadowTrip = await loadShadowTrip(tripId);
   return buildAdminMapTravelData(unifiedData, shadowTrip);
-});
+}

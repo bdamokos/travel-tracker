@@ -20,6 +20,7 @@ import {
   syncOfflineDeltaQueue
 } from '@/app/lib/offlineDeltaSync';
 import { getCachedTravelData, setCachedTravelData } from '@/app/lib/travelDataCache';
+import { usePublishUnsavedEdits } from '@/app/lib/unsavedEdits';
 
 interface ExistingTrip {
   id: string;
@@ -57,6 +58,7 @@ export function useTripEditor(tripId: string | null) {
   const [loading, setLoading] = useState(true);
   const [autoSaving, setAutoSaving] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  usePublishUnsavedEdits(hasUnsavedChanges || autoSaving);
   const [travelData, setTravelData] = useState<TravelData>(() =>
     cachedTravelSnapshot ?? {
       title: '',

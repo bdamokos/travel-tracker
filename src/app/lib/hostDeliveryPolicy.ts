@@ -5,8 +5,16 @@
  * so these rules cannot live in next.config `headers()`, which is fixed at build time.
  */
 
-/** Public map pages: browsers revalidate, shared caches (Cloudflare) may keep them for 10 minutes. */
-export const PUBLIC_PAGE_CACHE_CONTROL = 'public, max-age=0, s-maxage=600, stale-while-revalidate=86400';
+/**
+ * Public map, embed, list and calendar pages: browsers revalidate, shared caches (Cloudflare) may keep
+ * them for 10 minutes and serve them stale for at most 10 more while revalidating. The stale window
+ * must stay short: these pages carry content gated only by privacy flags (calendar pages serialise
+ * accommodation details), so after the owner makes something private a rarely visited page must not
+ * keep showing it for long. Public visitors therefore see a privacy change within 20 minutes.
+ */
+export const PUBLIC_PAGE_SHARED_MAX_AGE_SECONDS = 600;
+export const PUBLIC_PAGE_STALE_WHILE_REVALIDATE_SECONDS = 600;
+export const PUBLIC_PAGE_CACHE_CONTROL = `public, max-age=0, s-maxage=${PUBLIC_PAGE_SHARED_MAX_AGE_SECONDS}, stale-while-revalidate=${PUBLIC_PAGE_STALE_WHILE_REVALIDATE_SECONDS}`;
 /** Admin app shell: never shared, always revalidated, but storable so the admin service worker can keep it offline. */
 export const ADMIN_SHELL_CACHE_CONTROL = 'private, no-cache';
 export const NO_STORE_CACHE_CONTROL = 'no-store';

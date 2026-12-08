@@ -13,7 +13,8 @@ export type TravelItemsSummaryRouteSegment = {
   id: string;
   from: string;
   to: string;
-  date?: Date | string | null;
+  /** ISO string when the trip stored a timestamp. */
+  date?: string | null;
   departureTime?: string | null;
   transportType?: string | null;
   type?: string | null;
@@ -53,16 +54,27 @@ type RouteSource = RouteSegmentSource & { subRoutes?: RouteSegmentSource[] };
 const optionalString = (value: unknown): string | null | undefined =>
   typeof value === 'string' || value === null ? value : undefined;
 
+/**
+ * Trips are parsed with dateReviver, which turns any ISO timestamp string into a Date, including
+ * legacy `departureTime` values. Keep valid dates as ISO strings and drop invalid ones; otherwise
+ * routes dated only by their legacy departure time show up undated in the pickers.
+ */
+const optionalDateString = (value: unknown): string | null | undefined => {
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? undefined : value.toISOString();
+  }
+  return optionalString(value);
+};
+
 const summarizeSegment = (segment: RouteSegmentSource): TravelItemsSummaryRouteSegment => {
   const summary: TravelItemsSummaryRouteSegment = {
     id: segment.id,
     from: segment.from,
     to: segment.to
   };
-  if (segment.date instanceof Date || typeof segment.date === 'string' || segment.date === null) {
-    summary.date = segment.date;
-  }
-  const departureTime = optionalString(segment.departureTime);
+  const date = optionalDateString(segment.date);
+  if (date !== undefined) summary.date = date;
+  const departureTime = optionalDateString(segment.departureTime);
   if (departureTime !== undefined) summary.departureTime = departureTime;
   const transportType = optionalString(segment.transportType);
   if (transportType !== undefined) summary.transportType = transportType;

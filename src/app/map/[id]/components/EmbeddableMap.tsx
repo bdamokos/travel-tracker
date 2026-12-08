@@ -10,6 +10,7 @@ import { findClosestLocationToCurrentDate, formatDateRange, getLocationTemporalD
 import { mergeLocationVisits, type MergedLocationVisit } from '@/app/lib/locationVisitUtils';
 import { getRouteStyle, transportationConfig } from '@/app/lib/routeUtils';
 import { decodePolyline } from '@/app/lib/polyline';
+import { createDetailLevelLoader } from '@/app/lib/mapDetailLevelLoader';
 import type { MapGeometryPayload, MapViewModel } from '@/app/lib/publicMapModel';
 import { toWeatherPointKey } from '@/app/lib/weatherPointKey';
 import { bindPopupTodayWeather, createDailyTodayWeatherStores, type TodayWeatherBlock } from '@/app/lib/todayWeatherClient';
@@ -1222,15 +1223,14 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ model, debug = false, pub
       return polyline;
     });
 
-    const requestedDetailLevels = new Set<number>();
-    const applyDetailLevel = (payload: MapGeometryPayload) => {
+    const applyDetailLevel = (payload: MapGeometryPayload): boolean => {
       if (
         isDisposed
         || payload.v !== model.version
         || payload.lod <= loadedDetailLevel
         || payload.lines.length !== segmentPolylines.length
       ) {
-        return;
+        return false;
       }
       loadedDetailLevel = payload.lod;
       payload.lines.forEach((line, index) => {
@@ -1240,28 +1240,28 @@ const EmbeddableMap: React.FC<EmbeddableMapProps> = ({ model, debug = false, pub
       if (debug) {
         console.log(`[EmbeddableMap] Applied detail level ${payload.lod} for trip ${model.id}`);
       }
+      return true;
     };
 
+    // A failed level keeps the coarser geometry and is requested again on a later zoom.
+    const detailLevelLoader = createDetailLevelLoader({
+      detailLevels: model.detailLevels,
+      fetchLevel: async (lod) => {
+        const response = await fetch(getMapGeometryRequestUrl(model.id, model.version, lod, publicGeometry));
+        if (!response.ok) {
+          console.error(`[EmbeddableMap] Detailed route geometry request failed with ${response.status}`);
+          return null;
+        }
+        const payload: unknown = await response.json();
+        return isGeometryPayload(payload) ? payload : null;
+      },
+      applyLevel: applyDetailLevel,
+      onError: (error) => {
+        console.error('[EmbeddableMap] Failed to load detailed route geometry', error);
+      },
+    });
     const loadDetailForZoom = () => {
-      const zoom = map.getZoom();
-      const target = model.detailLevels
-        .filter(level => zoom >= level.minZoom)
-        .reduce<number>((best, level) => Math.max(best, level.lod), 0);
-      if (target <= loadedDetailLevel || requestedDetailLevels.has(target)) return;
-
-      requestedDetailLevels.add(target);
-      fetch(getMapGeometryRequestUrl(model.id, model.version, target, publicGeometry))
-        .then(response => (response.ok ? response.json() : null))
-        .then((payload: unknown) => {
-          if (isGeometryPayload(payload)) {
-            applyDetailLevel(payload);
-          }
-        })
-        .catch((error) => {
-          // Keep the coarser geometry; a later zoom may try again.
-          requestedDetailLevels.delete(target);
-          console.error('[EmbeddableMap] Failed to load detailed route geometry', error);
-        });
+      detailLevelLoader.loadForZoom(map.getZoom());
     };
 
     if (segmentPolylines.some(Boolean)) {

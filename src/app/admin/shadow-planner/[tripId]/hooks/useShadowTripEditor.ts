@@ -10,6 +10,7 @@ import { geocodeLocation as geocodeLocationService } from '@/app/services/geocod
 import { generateRoutePoints } from '@/app/lib/routeUtils';
 import { REAL_LOCATION_MARKER } from '@/app/lib/shadowConstants'; // Fixed: removed unused SHADOW_LOCATION_PREFIX import
 import { getTodayLocalDay, parseDateAsLocalDay } from '@/app/lib/localDateUtils';
+import { usePublishUnsavedEdits } from '@/app/lib/unsavedEdits';
 
 type ShadowRoutePayload = {
   id?: string;
@@ -34,6 +35,7 @@ export function useShadowTripEditor(tripId: string) {
   const [loading, setLoading] = useState(true);
   const [autoSaving, setAutoSaving] = useState(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  usePublishUnsavedEdits(hasUnsavedChanges || autoSaving);
   const [travelData, setTravelData] = useState<TravelData | null>(null);
   const [costData, setCostData] = useState<CostTrackingData | null>(null);
   const [travelLookup, setTravelLookup] = useState<ExpenseTravelLookup | null>(null);
